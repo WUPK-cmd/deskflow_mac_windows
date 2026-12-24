@@ -372,8 +372,7 @@ private:
     ClipboardInfo() = default;
 
   public:
-    Clipboard m_clipboard;
-    std::string m_clipboardData;
+    ClipboardSnapshot m_snapshot;
     std::string m_clipboardOwner;
     uint32_t m_clipboardSeqNum = 0;
     uint64_t m_primaryGeneration = 0;

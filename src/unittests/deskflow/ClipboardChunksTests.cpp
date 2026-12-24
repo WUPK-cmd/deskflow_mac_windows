@@ -218,22 +218,26 @@ void ClipboardChunksTests::readVariableStringRejectsInvalidLength()
   QVERIFY(value.empty());
 }
 
-void ClipboardChunksTests::startFormatData()
+void ClipboardChunksTests::encodedPacketMatchesProtocol_data()
 {
-  ClipboardID id = 0;
-  uint32_t sequence = 0;
-  std::string mockDataSize("10");
-  ClipboardChunk *chunk = ClipboardChunk::start(id, sequence, mockDataSize);
-  uint32_t temp_m_chunk;
-  memcpy(&temp_m_chunk, &(chunk->m_chunk[1]), 4);
+  QTest::addColumn<int>("mark");
+  QTest::addColumn<QByteArray>("data");
+  QTest::newRow("start") << ChunkType::DataStart << QByteArray("16384");
+  QTest::newRow("binary chunk") << ChunkType::DataChunk << QByteArray::fromHex("00deadbeef00");
+  QTest::newRow("full chunk") << ChunkType::DataChunk << QByteArray(16 * 1024, 'X');
+  QTest::newRow("empty chunk") << ChunkType::DataChunk << QByteArray{};
+  QTest::newRow("end") << ChunkType::DataEnd << QByteArray{};
+}
 
-  QCOMPARE(chunk->m_chunk[0], id);
-  QCOMPARE(temp_m_chunk, sequence);
-  QCOMPARE(chunk->m_chunk[5], ChunkType::DataStart);
-  QCOMPARE(chunk->m_chunk[6], '1');
-  QCOMPARE(chunk->m_chunk[7], '0');
-  QCOMPARE(chunk->m_chunk[8], '\0');
-  delete chunk;
+void ClipboardChunksTests::encodedPacketMatchesProtocol()
+{
+  QFETCH(int, mark);
+  QFETCH(QByteArray, data);
+  constexpr uint32_t sequence = 0x88776655;
+  const auto bytes = data.toStdString();
+  const auto packet = ClipboardChunk::encode(1, sequence, static_cast<uint8_t>(mark), bytes);
+  const auto expected = "DCLP" + encodeClipboardMsg(1, sequence, static_cast<uint8_t>(mark), bytes);
+  QCOMPARE(std::string(packet.begin(), packet.end()), expected);
 }
 
 void ClipboardChunksTests::packetFilterRejectsInvalidHeader_data()
@@ -301,48 +305,6 @@ void ClipboardChunksTests::packetFilterWritesCompleteSmallPacket()
 
   QCOMPARE(QByteArray::fromStdString(stream.str()), expected);
   QCOMPARE(stream.writes(), writes);
-}
-
-void ClipboardChunksTests::formatDataChunk()
-{
-  ClipboardID id = 0;
-  uint32_t sequence = 1;
-  uint32_t temp_m_chunk;
-  std::string mockData("mock data");
-  ClipboardChunk *chunk = ClipboardChunk::data(id, sequence, mockData);
-  memcpy(&temp_m_chunk, &chunk->m_chunk[1], 4);
-
-  QCOMPARE(chunk->m_chunk[0], id);
-  QCOMPARE(temp_m_chunk, sequence);
-  QCOMPARE(chunk->m_chunk[5], ChunkType::DataChunk);
-  QCOMPARE(chunk->m_chunk[6], 'm');
-  QCOMPARE(chunk->m_chunk[7], 'o');
-  QCOMPARE(chunk->m_chunk[8], 'c');
-  QCOMPARE(chunk->m_chunk[9], 'k');
-  QCOMPARE(chunk->m_chunk[10], ' ');
-  QCOMPARE(chunk->m_chunk[11], 'd');
-  QCOMPARE(chunk->m_chunk[12], 'a');
-  QCOMPARE(chunk->m_chunk[13], 't');
-  QCOMPARE(chunk->m_chunk[14], 'a');
-  QCOMPARE(chunk->m_chunk[15], '\0');
-
-  delete chunk;
-}
-
-void ClipboardChunksTests::endFormatData()
-{
-  ClipboardID id = 1;
-  uint32_t sequence = 1;
-  uint32_t temp_m_chunk;
-  ClipboardChunk *chunk = ClipboardChunk::end(id, sequence);
-  memcpy(&temp_m_chunk, &chunk->m_chunk[1], 4);
-
-  QCOMPARE(chunk->m_chunk[0], id);
-  QCOMPARE(temp_m_chunk, sequence);
-  QCOMPARE(chunk->m_chunk[5], ChunkType::DataEnd);
-  QCOMPARE(chunk->m_chunk[6], '\0');
-
-  delete chunk;
 }
 
 void ClipboardChunksTests::assembleAllowsDataAtExpectedSizeAndLimit()

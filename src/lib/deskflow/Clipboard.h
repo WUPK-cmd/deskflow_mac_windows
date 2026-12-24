@@ -9,6 +9,7 @@
 
 #include "deskflow/IClipboard.h"
 
+#include <memory>
 #include <mutex>
 
 //! Memory buffer clipboard
@@ -61,4 +62,24 @@ private:
   Time m_timeOwned;
   bool m_added[static_cast<int>(Format::TotalFormats)] = {false, false, false};
   std::string m_data[static_cast<int>(Format::TotalFormats)] = {"", "", ""};
+};
+
+// Keep the native formats and their encoded bytes paired. Copies of a
+// snapshot share both buffers. A queued transfer only retains the bytes.
+class ClipboardSnapshot
+{
+public:
+  explicit ClipboardSnapshot(std::unique_ptr<Clipboard> contents = std::make_unique<Clipboard>());
+  const std::shared_ptr<const Clipboard> &contents() const
+  {
+    return m_contents;
+  }
+  const std::shared_ptr<const std::string> &bytes() const
+  {
+    return m_bytes;
+  }
+
+private:
+  std::shared_ptr<const Clipboard> m_contents;
+  std::shared_ptr<const std::string> m_bytes;
 };

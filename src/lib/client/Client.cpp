@@ -256,14 +256,14 @@ void Client::setClipboard(ClipboardID id, const IClipboard *clipboard)
 {
   m_computer->setClipboard(id, clipboard);
   m_ownClipboard[id] = false;
-  m_sentClipboard[id] = false;
+  m_dataClipboard[id].reset();
 }
 
 void Client::grabClipboard(ClipboardID id)
 {
   m_computer->grabClipboard(id);
   m_ownClipboard[id] = false;
-  m_sentClipboard[id] = false;
+  m_dataClipboard[id].reset();
 }
 
 void Client::setClipboardDirty(ClipboardID, bool)
@@ -437,10 +437,9 @@ void Client::sendClipboard(ClipboardID id)
     // save new time
     m_timeClipboard[id] = clipboard.getTime();
     // save and send data if different or not yet sent
-    if (!m_sentClipboard[id] || data != m_dataClipboard[id]) {
-      m_sentClipboard[id] = true;
-      m_dataClipboard[id] = data;
-      m_server->onClipboardChanged(id, &clipboard);
+    if (!m_dataClipboard[id] || data != *m_dataClipboard[id]) {
+      m_dataClipboard[id] = std::make_shared<const std::string>(std::move(data));
+      m_server->onClipboardChanged(id, m_dataClipboard[id]);
     }
   }
 }
@@ -619,7 +618,7 @@ void Client::handleConnected()
   // reset clipboard state
   for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
     m_ownClipboard[id] = false;
-    m_sentClipboard[id] = false;
+    m_dataClipboard[id].reset();
     m_timeClipboard[id] = 0;
   }
 }
@@ -699,7 +698,7 @@ void Client::handleClipboardGrabbed(const Event &event)
 
   // we now own the clipboard and it has not been sent to the server
   m_ownClipboard[info->m_id] = true;
-  m_sentClipboard[info->m_id] = false;
+  m_dataClipboard[info->m_id].reset();
   m_timeClipboard[info->m_id] = 0;
 
   // if we're not the active computer then send the clipboard now,

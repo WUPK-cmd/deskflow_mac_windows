@@ -7,9 +7,13 @@
 
 #include "deskflow/PacketStreamFilter.h"
 #include "base/IEventQueue.h"
+#include "base/Log.h"
 #include "deskflow/KeyTypes.h"
 #include "deskflow/Microphone.h"
 #include "deskflow/ProtocolTypes.h"
+#include "deskflow/StreamChunker.h"
+#include <QtGlobal>
+#include <algorithm>
 
 #include <cstring>
 #include <iterator>
@@ -20,6 +24,10 @@
 
 PacketStreamFilter::PacketStreamFilter(IEventQueue *events, deskflow::IStream *stream, bool adoptStream)
     : StreamFilter(events, stream, adoptStream),
+      m_nextReport(
+          qEnvironmentVariableIntValue("DESKFLOW_INPUT_STATS") == 1 ? Clock::now() + std::chrono::seconds(60)
+                                                                    : Clock::time_point::max()
+      ),
       m_events(events)
 {
   // do nothing
@@ -109,26 +117,71 @@ void PacketStreamFilter::write(const void *buffer, uint32_t count)
       std::vector<uint8_t>(data, data + count),
       count == 8 && memcmp(data, kMsgDMouseMove, 4) == 0 && m_mouseButtons.none(), clipboard
   };
-  if (count == 4 && memcmp(data, kMsgCKeepAlive, 4) == 0) {
-    // Heartbeats carry no input/clipboard dependency and must survive even a
-    // paste barrier queued behind a slow bulk transfer.
+  if (count == 8 && memcmp(data, kMsgDMouseMove, 4) == 0)
+    packet.moveQueuedAt = Clock::now();
+  const bool micAck = count == 4 && memcmp(data, deskflow::Microphone::kAckMessage, 4) == 0;
+  if (micAck || (count == 4 && memcmp(data, kMsgCKeepAlive, 4) == 0)) {
+    // Heartbeats and count-only audio acknowledgements have no dependency on
+    // a clipboard, paste or no-op reply. Never merge two acknowledgements.
+    if (micAck) {
+      ++m_stats.priorityMicAcks;
+      m_interactiveTurn = true;
+    }
     m_output.push_front(std::move(packet));
   } else if (isPriorityInput(data, count)) {
     // Cross only trailing unsent clipboard packets. Earlier input and modified
     // keyboard chords remain barriers, preserving their relative order.
     const auto start = m_firstTrailingClipboard;
-    if (packet.position && start != m_output.begin() && std::prev(start)->position)
+    if (start != m_output.end()) {
+      ++m_stats.priorityPasses;
+      m_interactiveTurn = true;
+    }
+    if (packet.position && start != m_output.begin() && std::prev(start)->position) {
+      ++m_stats.coalescedPositions;
       *std::prev(start) = std::move(packet);
-    else
+    } else {
       m_output.insert(start, std::move(packet));
+    }
   } else {
-    m_output.push_back(std::move(packet));
-    if (!clipboard)
-      m_firstTrailingClipboard = m_output.end();
-    else if (m_firstTrailingClipboard == m_output.end())
-      m_firstTrailingClipboard = std::prev(m_output.end());
+    appendOutput(std::move(packet));
   }
+  m_stats.peakQueueDepth = std::max(m_stats.peakQueueDepth, m_output.size());
   drainOutput();
+}
+
+void PacketStreamFilter::appendOutput(OutputPacket packet)
+{
+  m_output.push_back(std::move(packet));
+  if (!m_output.back().clipboard)
+    m_firstTrailingClipboard = m_output.end();
+  else if (m_firstTrailingClipboard == m_output.end())
+    m_firstTrailingClipboard = std::prev(m_output.end());
+}
+
+void PacketStreamFilter::queueClipboard(StreamChunker transfer)
+{
+  std::scoped_lock lock{m_mutex};
+  if (m_outputShutdown) {
+    m_events->addEvent(Event(EventTypes::StreamOutputError, getEventTarget()));
+    return;
+  }
+  OutputPacket packet{{}, false, true};
+  packet.transfer = std::make_unique<StreamChunker>(std::move(transfer));
+  appendOutput(std::move(packet));
+  m_stats.peakQueueDepth = std::max(m_stats.peakQueueDepth, m_output.size());
+  drainOutput();
+}
+
+bool PacketStreamFilter::canSendPriorityNow() const
+{
+  std::scoped_lock lock{m_mutex};
+  return !m_outputShutdown && m_firstTrailingClipboard == m_output.begin() && !getStream()->hasPendingOutput();
+}
+
+PacketStreamFilter::OutputStats PacketStreamFilter::outputStats() const
+{
+  std::scoped_lock lock{m_mutex};
+  return m_stats;
 }
 
 bool PacketStreamFilter::isPriorityInput(const uint8_t *data, uint32_t count)
@@ -167,6 +220,11 @@ bool PacketStreamFilter::isPriorityInput(const uint8_t *data, uint32_t count)
   const auto mask = (uint32_t(data[6]) << 8) | uint32_t(data[7]);
   constexpr auto dependencyModifiers =
       KeyModifierControl | KeyModifierAlt | KeyModifierMeta | KeyModifierSuper | KeyModifierAltGr;
+  // A standalone Ctrl release cannot paste. The insertion point still keeps it
+  // behind any earlier chord, key press or clipboard ownership change.
+  if ((count == 8 || count == 10) && memcmp(data, kMsgDKeyUp, 4) == 0 &&
+      (key == kKeyControl_L || key == kKeyControl_R) && !(mask & (dependencyModifiers & ~KeyModifierControl)))
+    return true;
   if (mask & dependencyModifiers)
     return false;
   if ((key >= kKeyControl_L && key <= kKeyControl_R) || (key >= kKeyMeta_L && key <= kKeySuper_R) || key == kKeyAltGr)
@@ -203,11 +261,44 @@ void PacketStreamFilter::writePacket(const void *buffer, uint32_t count, bool pa
 
 PacketStreamFilter::OutputPacket PacketStreamFilter::takeNextOutput()
 {
+  // Retain the node (and its position relative to a paste) through DataEnd.
+  auto &front = m_output.front();
+  if (front.transfer) {
+    auto data = front.transfer->nextPacket();
+    if (!front.transfer->done())
+      return {std::move(data), false, true};
+    front.data = std::move(data);
+    m_bulkDelayMs = kNormalBulkDelayMs;
+    m_clearTurns = 0;
+  }
   if (m_firstTrailingClipboard == m_output.begin())
     ++m_firstTrailingClipboard;
   auto packet = std::move(m_output.front());
   m_output.pop_front();
+  if (packet.moveQueuedAt != Clock::time_point{}) {
+    const auto now = Clock::now();
+    const auto wait = std::chrono::duration_cast<std::chrono::microseconds>(now - packet.moveQueuedAt);
+    ++m_stats.queuedMovesSent;
+    m_stats.maxMoveWaitUs = std::max<int64_t>(m_stats.maxMoveWaitUs, wait.count());
+    reportStats(now);
+  }
   return packet;
+}
+
+void PacketStreamFilter::reportStats(Clock::time_point now)
+{
+  if (now < m_nextReport)
+    return;
+  m_nextReport = now + std::chrono::seconds(60);
+  LOG_INFO(
+      "output queue totals: peak=%zu priority=%llu merged=%llu queuedMoves=%llu maxMoveWaitUs=%lld "
+      "priorityMicAcks=%llu bulkBackoffs=%llu bulkDelayMs=%d",
+      m_stats.peakQueueDepth, static_cast<unsigned long long>(m_stats.priorityPasses),
+      static_cast<unsigned long long>(m_stats.coalescedPositions),
+      static_cast<unsigned long long>(m_stats.queuedMovesSent), static_cast<long long>(m_stats.maxMoveWaitUs),
+      static_cast<unsigned long long>(m_stats.priorityMicAcks), static_cast<unsigned long long>(m_stats.bulkBackoffs),
+      m_bulkDelayMs
+  );
 }
 
 void PacketStreamFilter::drainOutput()
@@ -226,20 +317,45 @@ void PacketStreamFilter::startBulkTimer()
 {
   if (m_bulkTimer)
     return;
-  // One existing 16 KiB chunk per five-millisecond turn bounds bulk feeding.
-  // Socket/TLS completion alone cannot pour the whole transfer into the kernel.
-  // Input already ahead of the next chunk remains runnable during this pause.
-  m_bulkTimer = m_events->newOneShotTimer(0.005, nullptr);
+  // One chunk per turn even if the socket drains immediately. Only bulk
+  // packets wait for this timer. All pressure signals are local to this stream.
+  m_interactiveTurn = false;
+  m_bulkTimer = m_events->newOneShotTimer(m_bulkDelayMs / 1000.0, nullptr);
   if (!m_bulkTimer)
     return;
   m_events->addHandler(EventTypes::Timer, m_bulkTimer, [this](const auto &) {
     std::scoped_lock lock{m_mutex};
     cancelBulkTimer();
+    updateBulkPacing();
     const bool wasQueued = !m_output.empty();
     drainOutput();
     if (wasQueued && m_output.empty() && !getStream()->hasPendingOutput())
       m_events->addEvent(Event(EventTypes::StreamOutputFlushed, getEventTarget()));
   });
+}
+
+void PacketStreamFilter::updateBulkPacing()
+{
+  // A socket still busy at the end of a turn is a pressure signal, not a
+  // measurement of network RTT. Back off quickly and accelerate cautiously.
+  constexpr int minDelayMs = 3;
+  constexpr int maxDelayMs = 10;
+  if (getStream()->hasPendingOutput()) {
+    m_bulkDelayMs = std::min(maxDelayMs, m_bulkDelayMs + 2);
+    ++m_stats.bulkBackoffs;
+    m_clearTurns = 0;
+  } else {
+    const int floor = m_interactiveTurn ? kNormalBulkDelayMs : minDelayMs;
+    m_bulkDelayMs = std::max(floor, m_bulkDelayMs);
+    if (m_interactiveTurn && m_bulkDelayMs == kNormalBulkDelayMs) {
+      m_clearTurns = 0;
+    } else if (++m_clearTurns == 4) {
+      m_bulkDelayMs = std::max(floor, m_bulkDelayMs - 1);
+      m_clearTurns = 0;
+    }
+  }
+  if (m_nextReport != Clock::time_point::max())
+    reportStats(Clock::now());
 }
 
 void PacketStreamFilter::cancelBulkTimer()

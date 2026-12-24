@@ -204,7 +204,7 @@ void ClientProxy1_0::handleFlatline()
 
 bool ClientProxy1_0::getClipboard(ClipboardID id, IClipboard *clipboard) const
 {
-  Clipboard::copy(clipboard, &m_clipboard[id].m_clipboard);
+  Clipboard::copy(clipboard, m_clipboard[id].m_clipboard.get());
   return true;
 }
 

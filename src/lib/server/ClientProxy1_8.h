@@ -10,6 +10,9 @@
 
 #include <QString>
 
+#include <array>
+#include <chrono>
+
 class ClientProxy1_8 : public ClientProxy1_7
 {
 public:
@@ -23,6 +26,7 @@ public:
   void keyRepeat(KeyID, KeyModifierMask, int32_t count, KeyButton, const std::string &) override;
   void offerMicrophone(OptionsList &options, const QString &targetFingerprint);
   bool acceptsMicrophone() const;
+  bool canSendMicrophone() const;
   void sendMicrophone(const std::string &pcm);
 
 protected:
@@ -33,5 +37,10 @@ private:
   const QString m_verifiedFingerprint;
   bool m_microphoneOffered = false;
   bool m_microphoneReady = false;
-  unsigned m_microphoneFramesPending = 0;
+  using Clock = std::chrono::steady_clock;
+  std::array<Clock::time_point, 2> m_microphoneSentAt{};
+  size_t m_microphoneFramesPending = 0;
+  uint64_t m_framesAcknowledged = 0;
+  int64_t m_maxAckUs = 0;
+  Clock::time_point m_nextReport;
 };

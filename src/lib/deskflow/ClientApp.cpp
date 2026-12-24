@@ -48,6 +48,11 @@ ClientApp::ClientApp(IEventQueue *events, const QString &processName) : App(even
   // do nothing
 }
 
+ClientApp::~ClientApp()
+{
+  cancelClientRestart();
+}
+
 void ClientApp::parseArgs()
 {
   // save server addresses (comma-separated list supported)
@@ -148,30 +153,49 @@ void ClientApp::closeClientComputer(deskflow::Computer *computer)
   }
 }
 
-void ClientApp::handleClientRestart(const Event &, EventQueueTimer *timer)
+void ClientApp::cancelClientRestart()
 {
-  // discard old timer
-  getEvents()->deleteTimer(timer);
-  getEvents()->removeHandler(EventTypes::Timer, timer);
-
-  // reconnect
-  startClient();
+  if (!m_restartTimer)
+    return;
+  getEvents()->removeHandler(EventTypes::Timer, m_restartTimer);
+  getEvents()->deleteTimer(m_restartTimer);
+  m_restartTimer = nullptr;
 }
 
 void ClientApp::scheduleClientRestart(double retryTime)
 {
+  if (m_restartTimer)
+    return;
+  m_restartTimer = getEvents()->newOneShotTimer(retryTime, nullptr);
+  if (!m_restartTimer) {
+    LOG_ERR("could not schedule client reconnect");
+    return;
+  }
   LOG_DEBUG("retry in %.0f seconds", retryTime);
   ipcSendToClient("retryIn", QString::number(retryTime, 'f', 0));
-  // install a timer and handler to retry later
-  EventQueueTimer *timer = getEvents()->newOneShotTimer(retryTime, nullptr);
-  getEvents()->addHandler(EventTypes::Timer, timer, [this, timer](const auto &e) { handleClientRestart(e, timer); });
+  const auto generation = ++m_restartGeneration;
+  getEvents()->addHandler(EventTypes::Timer, m_restartTimer, [this, generation](const auto &) {
+    // An immediate resume can finish connecting before a scheduled retry.
+    // A stale callback must not consume a later retry, even if its timer
+    // happens to reuse the same address.
+    if (!m_restartTimer || generation != m_restartGeneration)
+      return;
+    cancelClientRestart();
+    if (!m_client || (!m_client->isConnected() && !m_client->isConnecting()))
+      startClient();
+  });
 }
 
 void ClientApp::handleClientConnected()
 {
   LOG_DEBUG("connected to server");
   ipcSendConnectionState(deskflow::core::ConnectionState::Connected);
-  // Reset server index on successful connection
+  cancelClientRestart();
+  m_retryCount = 0;
+  // Keep the working endpoint at the front for this run only. Index zero
+  // still marks a full retry cycle and the saved server list is unchanged.
+  if (m_currentServerIndex != 0)
+    m_serverAddresses.move(static_cast<qsizetype>(m_currentServerIndex), 0);
   m_currentServerIndex = 0;
   m_lastServerAddressIndex = 0;
 }
@@ -309,6 +333,7 @@ bool ClientApp::startClient()
 
 void ClientApp::stopClient()
 {
+  cancelClientRestart();
   closeClient(m_client);
   closeClientComputer(m_clientComputer);
   m_client = nullptr;

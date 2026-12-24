@@ -60,11 +60,6 @@ Server::Server(ServerConfig &config, PrimaryClient *primaryClient, deskflow::Com
   for (auto &clipboard : m_clipboards) {
     clipboard.m_clipboardOwner = primaryName;
     clipboard.m_clipboardSeqNum = m_seqNum;
-    if (clipboard.m_clipboard.open(0)) {
-      clipboard.m_clipboard.empty();
-      clipboard.m_clipboard.close();
-    }
-    clipboard.m_clipboardData = clipboard.m_clipboard.marshall();
   }
 
   // install event handlers
@@ -498,8 +493,8 @@ void Server::switchComputer(BaseClientProxy *dst, int32_t x, int32_t y, bool for
         if (leavingPrimary && clipboard.m_clipboardOwner == getName(m_primaryClient)) {
           refreshClipboard(m_primaryClient, id, clipboard.m_clipboardSeqNum);
         }
-        if (!clipboard.m_pendingCapture && clipboard.m_clipboardData.size() <= getMaximumClipboardSizeBytes())
-          m_active->setClipboard(id, &clipboard.m_clipboard);
+        if (!clipboard.m_pendingCapture && clipboard.m_snapshot.bytes()->size() <= getMaximumClipboardSizeBytes())
+          m_active->setClipboardSnapshot(id, clipboard.m_snapshot);
       }
     }
 
@@ -1195,11 +1190,7 @@ void Server::handleClipboardGrabbed(const Event &event, BaseClientProxy *grabber
     m_primaryClient->cancelClipboardRetries(info->m_id);
 
   // clear the clipboard data (since it's not known at this point)
-  if (clipboard.m_clipboard.open(0)) {
-    clipboard.m_clipboard.empty();
-    clipboard.m_clipboard.close();
-  }
-  clipboard.m_clipboardData = clipboard.m_clipboard.marshall();
+  clipboard.m_snapshot = ClipboardSnapshot{};
 
   // tell all other computers to take ownership of clipboard.  tell the
   // grabber that it's clipboard isn't dirty.
@@ -1448,7 +1439,7 @@ void Server::handleLockCursorToComputerEvent(const Event &event)
 void Server::onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, uint32_t seqNum)
 {
   if (refreshClipboard(sender, id, seqNum))
-    m_active->setClipboard(id, &m_clipboards[id].m_clipboard);
+    m_active->setClipboardSnapshot(id, m_clipboards[id].m_snapshot);
 }
 
 bool Server::refreshClipboard(const BaseClientProxy *sender, ClipboardID id, uint32_t seqNum)
@@ -1474,14 +1465,14 @@ bool Server::refreshClipboard(const BaseClientProxy *sender, ClipboardID id, uin
   clipboard.m_primaryGeneration = 0;
   const auto &native = m_clipboards[platform->nativeClipboardId(id)];
   const bool reuse = generation && generation == native.m_primaryGeneration;
-  Clipboard captured;
-  if (!reuse && !sender->getClipboard(id, &captured)) {
+  auto captured = reuse ? nullptr : std::make_unique<Clipboard>();
+  if (!reuse && !sender->getClipboard(id, captured.get())) {
     clipboard.m_pendingCapture = true;
     return false;
   }
 
-  auto data = reuse ? native.m_clipboardData : captured.marshall();
-  if (data.size() > getMaximumClipboardSizeBytes()) {
+  auto snapshot = reuse ? native.m_snapshot : ClipboardSnapshot(std::move(captured));
+  if (snapshot.bytes()->size() > getMaximumClipboardSizeBytes()) {
     clipboard.m_pendingCapture = true;
     LOG_WARN("not sending clipboard data, exceeds limit: %zu KB", m_maximumClipboardSize);
     return false;
@@ -1491,15 +1482,16 @@ bool Server::refreshClipboard(const BaseClientProxy *sender, ClipboardID id, uin
     clipboard.m_primaryGeneration = generation;
 
   // ignore if data hasn't changed
-  if (data == clipboard.m_clipboardData) {
+  if (snapshot.bytes() == clipboard.m_snapshot.bytes() || *snapshot.bytes() == *clipboard.m_snapshot.bytes()) {
+    if (reuse)
+      clipboard.m_snapshot = std::move(snapshot);
     LOG_DEBUG("ignored computer \"%s\" update of clipboard %d (unchanged)", clipboard.m_clipboardOwner.c_str(), id);
     return false;
   }
 
   // got new data
   LOG_INFO("computer \"%s\" updated clipboard %d", clipboard.m_clipboardOwner.c_str(), id);
-  Clipboard::copy(&clipboard.m_clipboard, reuse ? &native.m_clipboard : &captured);
-  clipboard.m_clipboardData = std::move(data);
+  clipboard.m_snapshot = std::move(snapshot);
 
   // tell all clients except the sender that the clipboard is dirty
   for (ClientList::const_iterator index = m_clients.begin(); index != m_clients.end(); ++index) {
@@ -2003,7 +1995,9 @@ void Server::sendMicrophoneFrame()
     return;
 
   updateMicrophoneRoute();
-  if (auto *proxy = dynamic_cast<ClientProxy1_8 *>(m_active); proxy && proxy->acceptsMicrophone()) {
+  // A busy socket can drain by the next 10 ms tick. Leave the latest frame
+  // in the worker slot until then so fresh capture can replace it as needed.
+  if (auto *proxy = dynamic_cast<ClientProxy1_8 *>(m_active); proxy && proxy->canSendMicrophone()) {
     const auto frame = m_microphone->takeFrame();
     if (!frame.isEmpty())
       proxy->sendMicrophone(frame.toStdString());

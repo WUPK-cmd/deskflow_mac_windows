@@ -19,6 +19,9 @@ private Q_SLOTS:
   void handleKeepAliveAlarm_timeout_queuesDisconnectRequest();
   void handleData_incompleteMessage_queuesDisconnectRequest();
   void parseHandshakeMessage_protocolError_queuesRefusalRequest();
+  void clipboardReturn_preservesEntrySequenceAndBytes();
+  void typingBurst_preservesKeysRepeatsAndReleases();
+  void controlMapping_preservesSideAndReleases();
   void mouseMove_idleBatch_coalescesToLatest();
   void mouseMove_afterDisplayChange_resumesOnAckWithoutKeypress();
   void mouseMove_dragBatch_preservesEveryPosition();

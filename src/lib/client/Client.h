@@ -237,9 +237,8 @@ private:
   bool m_suspended = false;
   bool m_connectOnResume = false;
   bool m_ownClipboard[kClipboardEnd];
-  bool m_sentClipboard[kClipboardEnd];
   IClipboard::Time m_timeClipboard[kClipboardEnd];
-  std::string m_dataClipboard[kClipboardEnd];
+  std::shared_ptr<const std::string> m_dataClipboard[kClipboardEnd];
   IEventQueue *m_events = nullptr;
   bool m_useSecureNetwork = false;
   bool m_enableClipboard = true;

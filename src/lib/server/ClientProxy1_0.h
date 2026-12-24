@@ -12,6 +12,8 @@
 #include "deskflow/ProtocolTypes.h"
 #include "server/ClientProxy.h"
 
+#include <memory>
+
 class Event;
 class EventQueueTimer;
 class IEventQueue;
@@ -85,7 +87,7 @@ protected:
     ClientClipboard() = default;
 
   public:
-    Clipboard m_clipboard;
+    std::shared_ptr<const Clipboard> m_clipboard = std::make_shared<Clipboard>();
     uint32_t m_sequenceNumber = 0;
     bool m_dirty = true;
   };

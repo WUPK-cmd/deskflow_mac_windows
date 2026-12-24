@@ -11,6 +11,7 @@
 #include <QObject>
 
 class QTimer;
+class NetworkMonitorTests;
 namespace deskflow::gui {
 
 /**
@@ -67,6 +68,15 @@ Q_SIGNALS:
   void ipAddressesChanged(const QStringList &addresses);
 
 private:
+  friend class ::NetworkMonitorTests;
+  struct Candidate
+  {
+    QHostAddress address;
+    bool isVirtual;
+    bool isWired;
+  };
+  static QStringList orderedAddresses(QList<Candidate> candidates);
+
   void setIpAddresses(const QStringList &newAddresses);
 
   /**

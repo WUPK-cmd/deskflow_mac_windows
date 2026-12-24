@@ -10,9 +10,11 @@
 #include "base/IEventQueue.h"
 #include "client/Client.h"
 #include "client/ServerProxy.h"
+#include "client/ServerProxy1_8.h"
 #include "deskflow/AppUtil.h"
 #include "deskflow/ClipboardChunk.h"
 #include "deskflow/Computer.h"
+#include "deskflow/OptionTypes.h"
 #include "deskflow/PlatformComputer.h"
 #include "deskflow/ProtocolTypes.h"
 #include "deskflow/ProtocolUtil.h"
@@ -29,6 +31,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -454,8 +457,34 @@ public:
   {
     calls.push_back(QString("relative:%1,%2").arg(x).arg(y));
   }
-  void keyUp(KeyID, KeyModifierMask, KeyButton) override
+  struct KeyEvent
   {
+    enum Action
+    {
+      Down,
+      Repeat,
+      Up
+    };
+    Action action;
+    KeyID key;
+    KeyModifierMask mask;
+    KeyButton button;
+    int32_t count;
+    std::string language;
+    bool operator==(const KeyEvent &) const = default;
+  };
+  std::vector<KeyEvent> keys;
+  void keyDown(KeyID key, KeyModifierMask mask, KeyButton button, const std::string &language) override
+  {
+    keys.push_back({KeyEvent::Down, key, mask, button, 1, language});
+  }
+  void keyRepeat(KeyID key, KeyModifierMask mask, int32_t count, KeyButton button, const std::string &language) override
+  {
+    keys.push_back({KeyEvent::Repeat, key, mask, button, count, language});
+  }
+  void keyUp(KeyID key, KeyModifierMask mask, KeyButton button) override
+  {
+    keys.push_back({KeyEvent::Up, key, mask, button, 1, {}});
     calls.push_back("keyUp");
   }
   void mouseWheel(int32_t x, int32_t y) override
@@ -465,10 +494,10 @@ public:
   QStringList calls;
 };
 
-class InputReceiver
+template <typename Proxy> class ProtocolReceiver
 {
 public:
-  InputReceiver()
+  ProtocolReceiver()
       : computer(new InertPlatformComputer(&events), &events),
         client(&events, &computer),
         proxy(&client, &stream, &events)
@@ -493,8 +522,10 @@ public:
   FakeStream stream;
   deskflow::Computer computer;
   RecordingClient client;
-  ServerProxy proxy;
+  Proxy proxy;
 };
+
+using InputReceiver = ProtocolReceiver<ServerProxy>;
 
 Client *undereferenceableClient()
 {
@@ -581,6 +612,75 @@ void ServerProxyTests::parseHandshakeMessage_protocolError_queuesRefusalRequest(
   QVERIFY(request->kind() == Client::DisconnectRequest::Kind::Refuse);
   QVERIFY(request->refusalReason() == deskflow::core::ConnectionRefusal::ProtocolError);
   QCOMPARE(QString::fromUtf8(request->message()), QStringLiteral("server reported a protocol error"));
+}
+
+void ServerProxyTests::clipboardReturn_preservesEntrySequenceAndBytes()
+{
+  ProtocolReceiver<ServerProxy1_8> receiver;
+  receiver.send(kMsgCEnter, 4, 5, 0x12345678, 0);
+  receiver.pump();
+  receiver.stream.takeWritten();
+  const auto payload = std::make_shared<const std::string>("A\0B", 3);
+  receiver.proxy.onGrabClipboard(1);
+  receiver.proxy.onClipboardChanged(1, payload);
+  FakeStream expected;
+  const std::string size = "3";
+  const std::string empty;
+  ProtocolUtil::writef(&expected, kMsgCClipboard, 1, 0x12345678);
+  ProtocolUtil::writef(&expected, kMsgDClipboard, 1, 0x12345678, ChunkType::DataStart, &size);
+  ProtocolUtil::writef(&expected, kMsgDClipboard, 1, 0x12345678, ChunkType::DataChunk, payload.get());
+  ProtocolUtil::writef(&expected, kMsgDClipboard, 1, 0x12345678, ChunkType::DataEnd, &empty);
+  QCOMPARE(receiver.stream.takeWritten(), expected.takeWritten());
+}
+
+void ServerProxyTests::typingBurst_preservesKeysRepeatsAndReleases()
+{
+  using Key = RecordingClient::KeyEvent;
+  ProtocolReceiver<ServerProxy1_8> receiver;
+  const std::string language = "en";
+  std::vector<Key> expected;
+  for (int i = 0; i < 256; ++i) {
+    const KeyID key = i % 2 ? 'a' : 's';
+    const KeyButton button = i % 2 ? 0x1e : 0x1f;
+    receiver.send(kMsgDKeyDown, key, 0, button, &language);
+    expected.push_back({Key::Down, key, 0, button, 1, language});
+    receiver.send(kMsgDMouseMove, i, i);
+    if (i % 16 == 0) {
+      receiver.send(kMsgDKeyRepeat, key, 0, 3, button, &language);
+      expected.push_back({Key::Repeat, key, 0, button, 3, language});
+    }
+    receiver.send(kMsgDKeyUp, key, 0, button);
+    expected.push_back({Key::Up, key, 0, button, 1, {}});
+  }
+  receiver.pump();
+  QCOMPARE(receiver.client.keys.size(), expected.size());
+  for (size_t i = 0; i < expected.size(); ++i)
+    QVERIFY2(receiver.client.keys[i] == expected[i], qPrintable(QString("key event %1").arg(i)));
+}
+
+void ServerProxyTests::controlMapping_preservesSideAndReleases()
+{
+  using Key = RecordingClient::KeyEvent;
+  ProtocolReceiver<ServerProxy1_8> receiver;
+  OptionsList options{kOptionModifierMapForControl, kKeyModifierIDSuper};
+  receiver.send(kMsgDSetOptions, &options);
+  const std::string language = "en";
+  receiver.send(kMsgDKeyDown, kKeyControl_R, KeyModifierControl, 0x11d, &language);
+  receiver.send(kMsgDKeyDown, 'c', KeyModifierControl, 0x2e, &language);
+  receiver.send(kMsgDKeyUp, 'c', KeyModifierControl, 0x2e);
+  receiver.send(kMsgDKeyUp, kKeyControl_R, 0, 0x11d);
+  receiver.send(kMsgDKeyDown, 'a', 0, 0x1e, &language);
+  receiver.send(kMsgDKeyUp, 'a', 0, 0x1e);
+  receiver.pump();
+  const std::vector<Key> expected{
+      {Key::Down, kKeySuper_R, KeyModifierSuper, 0x11d, 1, language},
+      {Key::Down, 'c', KeyModifierSuper, 0x2e, 1, language},
+      {Key::Up, 'c', KeyModifierSuper, 0x2e, 1, {}},
+      {Key::Up, kKeySuper_R, 0, 0x11d, 1, {}},
+      {Key::Down, 'a', 0, 0x1e, 1, language},
+      {Key::Up, 'a', 0, 0x1e, 1, {}}
+  };
+  QVERIFY(receiver.client.keys == expected);
 }
 
 void ServerProxyTests::mouseMove_idleBatch_coalescesToLatest()

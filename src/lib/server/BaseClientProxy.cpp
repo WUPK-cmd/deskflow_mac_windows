@@ -6,6 +6,7 @@
  */
 
 #include "server/BaseClientProxy.h"
+#include "deskflow/Clipboard.h"
 
 //
 // BaseClientProxy
@@ -31,4 +32,9 @@ void BaseClientProxy::getJumpCursorPos(int32_t &x, int32_t &y) const
 std::string BaseClientProxy::getName() const
 {
   return m_name;
+}
+
+void BaseClientProxy::setClipboardSnapshot(ClipboardID id, const ClipboardSnapshot &snapshot)
+{
+  setClipboard(id, snapshot.contents().get());
 }

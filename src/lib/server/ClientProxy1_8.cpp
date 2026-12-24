@@ -7,10 +7,11 @@
 #include "base/Log.h"
 #include "deskflow/KeyboardLayoutManager.h"
 #include "deskflow/Microphone.h"
+#include "deskflow/PacketStreamFilter.h"
 #include "deskflow/ProtocolUtil.h"
-#include "io/StreamFilter.h"
 #include "net/TCPSocket.h"
 
+#include <algorithm>
 #include <cstring>
 
 #include "ClientProxy1_8.h"
@@ -20,7 +21,11 @@ ClientProxy1_8::ClientProxy1_8(
     QString verifiedFingerprint
 )
     : ClientProxy1_7(name, adoptedStream, server, events),
-      m_verifiedFingerprint(std::move(verifiedFingerprint))
+      m_verifiedFingerprint(std::move(verifiedFingerprint)),
+      m_nextReport(
+          qEnvironmentVariableIntValue("DESKFLOW_INPUT_STATS") == 1 ? Clock::now() + std::chrono::seconds(60)
+                                                                    : Clock::time_point::max()
+      )
 {
   synchronizeLanguages();
 }
@@ -40,18 +45,22 @@ bool ClientProxy1_8::acceptsMicrophone() const
   return m_microphoneOffered && m_microphoneReady;
 }
 
+bool ClientProxy1_8::canSendMicrophone() const
+{
+  if (!acceptsMicrophone() || m_microphoneFramesPending >= m_microphoneSentAt.size())
+    return false;
+
+  const auto *filter = dynamic_cast<PacketStreamFilter *>(getStream());
+  return filter && dynamic_cast<TCPSocket *>(filter->getStream()) && filter->canSendPriorityNow();
+}
+
 void ClientProxy1_8::sendMicrophone(const std::string &pcm)
 {
-  if (!acceptsMicrophone() || m_microphoneFramesPending >= 2 || pcm.size() != deskflow::Microphone::kFrameBytes)
+  if (pcm.size() != deskflow::Microphone::kFrameBytes || !canSendMicrophone())
     return;
 
-  const auto *filter = dynamic_cast<StreamFilter *>(getStream());
-  const auto *socket = filter ? dynamic_cast<TCPSocket *>(filter->getStream()) : nullptr;
-  if (!socket || socket->hasPendingOutput())
-    return;
-
-  // Bound unacknowledged speech so it cannot accumulate ahead of input during a network stall.
-  ++m_microphoneFramesPending;
+  // Keep the existing two-frame cap. Acks are count-only and arrive over TCP.
+  m_microphoneSentAt[m_microphoneFramesPending++] = Clock::now();
   ProtocolUtil::writef(getStream(), deskflow::Microphone::kFrameMessage, &pcm);
 }
 
@@ -62,8 +71,21 @@ bool ClientProxy1_8::parseMessage(const uint8_t *code)
     return true;
   }
   if (std::memcmp(code, deskflow::Microphone::kAckMessage, 4) == 0) {
-    if (m_microphoneFramesPending)
+    if (m_microphoneFramesPending) {
+      const auto now = Clock::now();
+      const auto wait = std::chrono::duration_cast<std::chrono::microseconds>(now - m_microphoneSentAt.front());
+      m_microphoneSentAt.front() = m_microphoneSentAt.back();
       --m_microphoneFramesPending;
+      ++m_framesAcknowledged;
+      m_maxAckUs = std::max<int64_t>(m_maxAckUs, wait.count());
+      if (now >= m_nextReport) {
+        m_nextReport = now + std::chrono::seconds(60);
+        LOG_INFO(
+            "microphone totals: acknowledged=%llu maxAckUs=%lld", static_cast<unsigned long long>(m_framesAcknowledged),
+            static_cast<long long>(m_maxAckUs)
+        );
+      }
+    }
     return true;
   }
   return ClientProxy1_7::parseMessage(code);

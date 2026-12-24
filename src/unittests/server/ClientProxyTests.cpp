@@ -9,7 +9,10 @@
 #include "../deskflow/MockEventQueue.h"
 #include "deskflow/AppUtil.h"
 #include "deskflow/Microphone.h"
+#include "deskflow/PacketStreamFilter.h"
 #include "io/IStream.h"
+#include "net/SocketMultiplexer.h"
+#include "net/TCPSocket.h"
 #include "server/ClientProxy1_0.h"
 #include "server/ClientProxy1_1.h"
 #include "server/ClientProxy1_6.h"
@@ -102,6 +105,23 @@ private:
   QByteArray m_buffer;
 };
 
+// An unconnected socket that only counts bytes. No audio device is opened.
+class CountingSocket : public TCPSocket
+{
+public:
+  using TCPSocket::TCPSocket;
+  void write(const void *, uint32_t size) override
+  {
+    written += size;
+  }
+  bool hasPendingOutput() const override
+  {
+    return busy;
+  }
+  uint32_t written = 0;
+  bool busy = false;
+};
+
 class MicrophoneTestProxy : public ClientProxy1_8
 {
 public:
@@ -160,6 +180,9 @@ const std::string kLang = "en";
 
 void ClientProxyTests::initTestCase()
 {
+#ifdef Q_OS_WIN
+  m_arch.init();
+#endif
   // the 1.8 constructor reads the keyboard layouts through AppUtil::instance()
   static TestAppUtil appUtil;
 }
@@ -194,6 +217,69 @@ void ClientProxyTests::microphoneRequiresPinnedPeerAndOptIn()
   verified.offerMicrophone(options, {});
   QVERIFY(options.empty());
   QVERIFY(!verified.acceptsMicrophone());
+}
+
+void ClientProxyTests::microphoneKeepsOnlyFreshFrames()
+{
+  using namespace std::chrono_literals;
+  using Slot = deskflow::Microphone::FrameSlot;
+  const auto now = Slot::Clock::now();
+  Slot slot;
+  slot.put("old", now);
+  slot.put("fresh", now + 20ms);
+  QCOMPARE(slot.take(now + 30ms), QByteArray("fresh"));
+  QVERIFY(slot.take(now + 31ms).isEmpty());
+  slot.put("expired", now);
+  QVERIFY(slot.take(now + 40ms).isEmpty());
+  slot.put("prior route", now);
+  slot.clear();
+  QVERIFY(slot.take(now + 1ms).isEmpty());
+}
+
+void ClientProxyTests::microphoneWaitsForWritableStreamAndTwoAcks()
+{
+  using deskflow::Microphone;
+  MockEventQueue events;
+  SocketMultiplexer multiplexer;
+  auto *socket = new CountingSocket(&events, &multiplexer);
+  auto *filter = new PacketStreamFilter(&events, socket);
+  const QString fingerprint(64, QLatin1Char('a'));
+  MicrophoneTestProxy proxy("mac", filter, reinterpret_cast<Server *>(0x1), &events, fingerprint);
+  const std::string silence(Microphone::kFrameBytes, '\0');
+  const auto *ack = reinterpret_cast<const uint8_t *>(Microphone::kAckMessage);
+  const auto *ready = reinterpret_cast<const uint8_t *>(Microphone::kReadyMessage);
+  constexpr uint32_t packetBytes = 4 + 8 + Microphone::kFrameBytes;
+  socket->written = 0;
+  OptionsList options;
+  proxy.offerMicrophone(options, fingerprint);
+  proxy.sendMicrophone(silence);
+  QCOMPARE(socket->written, 0u);
+  QVERIFY(proxy.parseMessage(ready));
+  QVERIFY(proxy.parseMessage(ack)); // Stray ack must not create credit.
+  socket->busy = true;
+  QVERIFY(!proxy.canSendMicrophone());
+  proxy.sendMicrophone(silence);
+  socket->busy = false;
+  QVERIFY(proxy.canSendMicrophone());
+  proxy.sendMicrophone("short");
+  QCOMPARE(socket->written, 0u);
+  proxy.sendMicrophone(silence);
+  proxy.sendMicrophone(silence);
+  QVERIFY(!proxy.canSendMicrophone());
+  proxy.sendMicrophone(silence);
+  QCOMPARE(socket->written, 2 * packetBytes);
+  QVERIFY(proxy.parseMessage(ack));
+  QVERIFY(proxy.canSendMicrophone());
+  proxy.sendMicrophone(silence);
+  QCOMPARE(socket->written, 3 * packetBytes);
+  QVERIFY(!proxy.canSendMicrophone());
+  QVERIFY(proxy.parseMessage(ack));
+  QVERIFY(proxy.parseMessage(ack));
+  QVERIFY(proxy.canSendMicrophone());
+  proxy.offerMicrophone(options, {});
+  QVERIFY(!proxy.canSendMicrophone());
+  proxy.sendMicrophone(silence);
+  QCOMPARE(socket->written, 3 * packetBytes);
 }
 
 void ClientProxyTests::closeQueuesMessageWithoutWaitingForPeer()

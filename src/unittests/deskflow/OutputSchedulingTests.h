@@ -19,6 +19,9 @@ private Q_SLOTS:
   void heartbeatBypassesQueuedPasteBarrier();
   void bulkFeedWaitsForTimerWhileInputRemainsImmediate();
   void microphoneDoesNotTrapMotionBehindClipboard();
+  void microphoneAcksBypassReverseTransferAndNoops();
+  void bulkPacingAdaptsToPressureAndRecovers();
+  void bulkPacingProtectsActiveInput();
   void rapidReentryDoesNotWaitForClipboardOrKeypress();
   void destructionCancelsBulkTimer();
   void terminationCancelsBulkTimer_data();
@@ -45,6 +48,10 @@ private Q_SLOTS:
   void unbufferedOutputPreservesImmediateOrder();
   void streamsHaveIndependentPendingPositions();
   void clipboardChunksAreBoundedAndTransfersStaySerialized();
+  void largeClipboardUsesOneQueueEntryAndPreservesPaste();
+  void clipboardCancellationReleasesPayload_data();
+  void clipboardCancellationReleasesPayload();
+  void clipboardFlushDrainsEmptyAndPartialTransfers();
 
 private:
   Log m_log;

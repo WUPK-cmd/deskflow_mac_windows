@@ -8,6 +8,8 @@
 #include "deskflow/Clipboard.h"
 #include "base/Log.h"
 
+#include <utility>
+
 //
 // Clipboard
 //
@@ -116,4 +118,10 @@ void Clipboard::unmarshall(const std::string &data, Time time)
 std::string Clipboard::marshall() const
 {
   return IClipboard::marshall(this);
+}
+
+ClipboardSnapshot::ClipboardSnapshot(std::unique_ptr<Clipboard> contents)
+    : m_contents(std::move(contents)),
+      m_bytes(std::make_shared<const std::string>(m_contents->marshall()))
+{
 }

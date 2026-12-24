@@ -21,30 +21,25 @@ ClientProxy1_6::ClientProxy1_6(const std::string &name, deskflow::IStream *strea
     : ClientProxy1_5(name, stream, server, events),
       m_events(events)
 {
-  m_events->addHandler(EventTypes::ClipboardSending, this, [this](const auto &e) {
-    ClipboardChunk::send(getStream(), e.getDataObject());
-  });
-}
-
-ClientProxy1_6::~ClientProxy1_6()
-{
-  m_events->removeHandler(EventTypes::ClipboardSending, this);
 }
 
 void ClientProxy1_6::setClipboard(ClipboardID id, const IClipboard *clipboard)
 {
-  // ignore if this clipboard is already clean
-  if (m_clipboard[id].m_dirty) {
-    // this clipboard is now clean
-    m_clipboard[id].m_dirty = false;
-    Clipboard::copy(&m_clipboard[id].m_clipboard, clipboard);
+  if (!m_clipboard[id].m_dirty)
+    return;
+  auto copy = std::make_unique<Clipboard>();
+  if (Clipboard::copy(copy.get(), clipboard))
+    setClipboardSnapshot(id, ClipboardSnapshot(std::move(copy)));
+}
 
-    std::string data = m_clipboard[id].m_clipboard.marshall();
-
-    LOG_DEBUG("sending clipboard %d to \"%s\"", id, getName().c_str());
-
-    StreamChunker::sendClipboard(data, id, 0, m_events, this);
-  }
+void ClientProxy1_6::setClipboardSnapshot(ClipboardID id, const ClipboardSnapshot &snapshot)
+{
+  if (!m_clipboard[id].m_dirty)
+    return;
+  m_clipboard[id].m_dirty = false;
+  m_clipboard[id].m_clipboard = snapshot.contents();
+  LOG_DEBUG("sending clipboard %d to %s", id, getName().c_str());
+  StreamChunker::sendClipboard(getStream(), snapshot.bytes(), id, 0);
 }
 
 bool ClientProxy1_6::recvClipboard()
@@ -66,7 +61,9 @@ bool ClientProxy1_6::recvClipboard()
          m_clipboardDataCached.size())
     );
     // save clipboard
-    m_clipboard[id].m_clipboard.unmarshall(m_clipboardDataCached, 0);
+    auto contents = std::make_shared<Clipboard>();
+    contents->unmarshall(m_clipboardDataCached, 0);
+    m_clipboard[id].m_clipboard = std::move(contents);
     m_clipboard[id].m_sequenceNumber = seq;
     m_clipboardDataCached.clear();
     m_clipboardDataCached.shrink_to_fit();

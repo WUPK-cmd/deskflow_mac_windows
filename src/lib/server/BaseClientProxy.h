@@ -9,6 +9,8 @@
 
 #include "deskflow/IClient.h"
 
+class ClipboardSnapshot;
+
 namespace deskflow {
 class IStream;
 }
@@ -63,6 +65,9 @@ public:
   void enter(int32_t xAbs, int32_t yAbs, uint32_t seqNum, KeyModifierMask mask, bool forScreensaver) override = 0;
   bool leave() override = 0;
   void setClipboard(ClipboardID, const IClipboard *) override = 0;
+  // Local and legacy clients consume the clipboard object. Chunked transports
+  // can reuse the bytes already encoded and size-checked by Server.
+  virtual void setClipboardSnapshot(ClipboardID id, const ClipboardSnapshot &snapshot);
   void grabClipboard(ClipboardID) override = 0;
   void setClipboardDirty(ClipboardID, bool) override = 0;
   void keyDown(KeyID, KeyModifierMask, KeyButton, const std::string &) override = 0;

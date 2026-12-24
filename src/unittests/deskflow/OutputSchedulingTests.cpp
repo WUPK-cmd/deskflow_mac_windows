@@ -4,7 +4,6 @@
 #include "OutputSchedulingTests.h"
 
 #include "MockEventQueue.h"
-#include "deskflow/ClipboardChunk.h"
 #include "deskflow/KeyTypes.h"
 #include "deskflow/Microphone.h"
 #include "deskflow/PacketStreamFilter.h"
@@ -296,6 +295,7 @@ void OutputSchedulingTests::prioritizesPositionBeforeTrailingClipboardPackets()
   write(filter, end);
   stream.drainOutput(events);
   QCOMPARE(stream.packets(), (QList<QByteArray>{position(3, 4), start, data, end}));
+  QCOMPARE(filter.outputStats().priorityPasses, 2u);
 }
 
 void OutputSchedulingTests::respectsControlBarriers_data()
@@ -317,6 +317,9 @@ void OutputSchedulingTests::ordinaryInputOvertakesTrailingClipboard_data()
   QTest::newRow("key down") << message(kMsgDKeyDown1_1, 0x61, 0, 0x1e);
   QTest::newRow("language key down") << message(kMsgDKeyDown, 0x61, 0, 0x1e, &language);
   QTest::newRow("key up") << message(kMsgDKeyUp, 0x61, 0, 0x1e);
+  QTest::newRow("left control release") << message(kMsgDKeyUp, kKeyControl_L, 0, 0x1d);
+  QTest::newRow("right control release") << message(kMsgDKeyUp, kKeyControl_R, KeyModifierControl, 0x1d);
+  QTest::newRow("legacy control release") << message(kMsgDKeyUp1_0, kKeyControl_R, 0);
   QTest::newRow("key repeat") << message(kMsgDKeyRepeat1_1, 0x61, 0, 2, 0x1e);
   QTest::newRow("shift typing") << message(kMsgDKeyDown1_1, 0x41, KeyModifierShift, 0x1e);
   QTest::newRow("caps typing") << message(kMsgDKeyDown1_1, 0x41, KeyModifierCapsLock, 0x1e);
@@ -351,7 +354,8 @@ void OutputSchedulingTests::modifiedKeysRemainClipboardBarriers_data()
   QTest::newRow("shift insert") << message(kMsgDKeyDown1_1, kKeyInsert, KeyModifierShift, 0x52);
   QTest::newRow("shift delete") << message(kMsgDKeyDown1_1, kKeyDelete, KeyModifierShift, 0x53);
   QTest::newRow("shift keypad insert") << message(kMsgDKeyDown1_1, kKeyKP_Insert, KeyModifierShift, 0x52);
-  QTest::newRow("control key itself") << message(kMsgDKeyUp, kKeyControl_L, 0, 0x1d);
+  QTest::newRow("control press") << message(kMsgDKeyDown1_1, kKeyControl_L, 0, 0x1d);
+  QTest::newRow("control with alt") << message(kMsgDKeyUp, kKeyControl_L, KeyModifierAlt, 0x1d);
   QTest::newRow("meta key itself") << message(kMsgDKeyDown1_1, kKeyMeta_R, 0, 0x5c);
 }
 
@@ -423,13 +427,96 @@ void OutputSchedulingTests::microphoneDoesNotTrapMotionBehindClipboard()
   write(filter, enter);
   write(filter, first);
   write(filter, second);
+  QVERIFY(filter.canSendPriorityNow());
   write(filter, frame);
   write(filter, position(4, 50));
   QCOMPARE(stream.packets(), (QList<QByteArray>{enter, first, frame, position(4, 50)}));
   write(filter, paste);
+  QVERIFY(!filter.canSendPriorityNow());
   write(filter, frame);
   events.expireTimers();
+  QVERIFY(filter.canSendPriorityNow());
   QCOMPARE(stream.packets(), (QList<QByteArray>{enter, first, frame, position(4, 50), second, paste, frame}));
+}
+
+void OutputSchedulingTests::microphoneAcksBypassReverseTransferAndNoops()
+{
+  RecordingEventQueue events;
+  BufferedStream stream;
+  PacketStreamFilter filter(&events, &stream, false);
+  const auto ack = message(deskflow::Microphone::kAckMessage);
+  const auto noop = message(kMsgCNoop);
+  StreamChunker::sendClipboard(&filter, std::make_shared<const std::string>("image"), 1, 8);
+  stream.completeOutput(events, false);
+  write(filter, noop);
+  write(filter, ack);
+  write(filter, ack);
+  write(filter, ack + "x");
+  stream.completeOutput(events, false);
+  stream.completeOutput(events, false);
+  const QList<QByteArray> early{
+      clipboard(ChunkType::DataStart, "5", 1, 8), clipboard(ChunkType::DataChunk, "image", 1, 8), ack, ack
+  };
+  QCOMPARE(stream.packets(), early);
+  QCOMPARE(filter.outputStats().priorityMicAcks, 2u);
+  stream.drainOutput(events);
+  QCOMPARE(stream.packets(), early + QList<QByteArray>({clipboard(ChunkType::DataEnd, "", 1, 8), noop, ack + "x"}));
+}
+
+void OutputSchedulingTests::bulkPacingAdaptsToPressureAndRecovers()
+{
+  RecordingEventQueue events;
+  BufferedStream stream;
+  PacketStreamFilter filter(&events, &stream, false);
+  StreamChunker::sendClipboard(&filter, std::make_shared<const std::string>(64 * 16384, 'p'), 0, 7);
+  stream.completeOutput(events, false);
+  QCOMPARE(events.timers.size(), size_t(1));
+  QCOMPARE(events.timers.begin()->second->duration, 0.005);
+  // Expire the timer while the socket is still busy. No additional write
+  // can take place until the socket subsequently reports completion.
+  for (int i = 0; i < 5; ++i) {
+    const auto before = stream.writeAttempts;
+    events.expireTimers();
+    QCOMPARE(stream.writeAttempts, before);
+    stream.completeOutput(events, false);
+    QCOMPARE(events.timers.size(), size_t(1));
+    QVERIFY(events.timers.begin()->second->duration <= 0.010);
+  }
+  QCOMPARE(events.timers.begin()->second->duration, 0.010);
+  QCOMPARE(filter.outputStats().bulkBackoffs, 5u);
+  for (int i = 0; i < 40; ++i) {
+    stream.completeOutput(events);
+    QCOMPARE(events.timers.size(), size_t(1));
+    QVERIFY(events.timers.begin()->second->duration >= 0.003);
+  }
+  QCOMPARE(events.timers.begin()->second->duration, 0.003);
+  stream.drainOutput(events);
+  QVERIFY(!filter.hasPendingOutput());
+  QCOMPARE(stream.packets().size(), 66);
+  StreamChunker::sendClipboard(&filter, std::make_shared<const std::string>("new"), 1, 8);
+  stream.completeOutput(events, false);
+  QCOMPARE(events.timers.begin()->second->duration, 0.005);
+}
+
+void OutputSchedulingTests::bulkPacingProtectsActiveInput()
+{
+  RecordingEventQueue events;
+  BufferedStream stream(false);
+  PacketStreamFilter filter(&events, &stream, false);
+  StreamChunker::sendClipboard(&filter, std::make_shared<const std::string>(20 * 16384, 'p'), 0, 7);
+  for (int i = 0; i < 10; ++i)
+    events.expireTimers();
+  QCOMPARE(events.timers.size(), size_t(1));
+  QCOMPARE(events.timers.begin()->second->duration, 0.003);
+  write(filter, position(99, 1));
+  QCOMPARE(stream.packets().last(), position(99, 1));
+  events.expireTimers();
+  QCOMPARE(events.timers.begin()->second->duration, 0.005);
+  for (int i = 0; i < 6; ++i) {
+    write(filter, message(deskflow::Microphone::kAckMessage));
+    events.expireTimers();
+    QCOMPARE(events.timers.begin()->second->duration, 0.005);
+  }
 }
 
 void OutputSchedulingTests::rapidReentryDoesNotWaitForClipboardOrKeypress()
@@ -570,8 +657,10 @@ void OutputSchedulingTests::preservesClipboardBeforePasteKeys()
   write(filter, end);
   write(filter, controlDown);
   write(filter, pasteDown);
+  const auto release = message(kMsgDKeyUp, kKeyControl_L, 0, 0x1d);
+  write(filter, release);
   stream.drainOutput(events);
-  QCOMPARE(stream.packets(), (QList<QByteArray>{start, data, end, controlDown, pasteDown}));
+  QCOMPARE(stream.packets(), (QList<QByteArray>{start, data, end, controlDown, pasteDown, release}));
 }
 
 void OutputSchedulingTests::preservesDragMovesUntilEveryButtonIsReleased()
@@ -755,27 +844,27 @@ void OutputSchedulingTests::clipboardChunksAreBoundedAndTransfersStaySerialized(
   for (size_t i = 0; i < first.size(); ++i)
     first[i] = static_cast<char>(i % 256);
   const std::string second(16 * 1024, 'Z');
-  StreamChunker::sendClipboard(first, 0, 7, &events, &events);
-  StreamChunker::sendClipboard(second, 1, 8, &events, &events);
+  BufferedStream stream;
+  PacketStreamFilter filter(&events, &stream, false);
+  stream.makeBusy();
+  StreamChunker::sendClipboard(&filter, std::make_shared<const std::string>(first), 0, 7);
+  StreamChunker::sendClipboard(&filter, std::make_shared<const std::string>(second), 1, 8);
+  QCOMPARE(filter.outputStats().peakQueueDepth, 2u);
+  QVERIFY(events.posted.empty());
+  stream.drainOutput(events);
 
   ClipboardID activeId = kClipboardEnd;
   QList<int> completed;
   std::string assembled;
   size_t expectedSize = 0;
-  while (!events.posted.empty()) {
-    auto event = std::move(events.posted.front());
-    events.posted.pop_front();
-    QCOMPARE(event.getType(), EventTypes::ClipboardSending);
-    BufferedStream stream(false);
-    ClipboardChunk::send(&stream, event.getDataObject());
-    Event::deleteData(event);
-    QVERIFY(stream.bytes.size() >= 14);
-    QCOMPARE(stream.bytes.first(4), QByteArray("DCLP"));
-    const auto id = static_cast<ClipboardID>(stream.bytes[4]);
-    const auto sequence = qFromBigEndian<quint32>(stream.bytes.constData() + 5);
-    const auto mark = static_cast<uint8_t>(stream.bytes[9]);
-    const auto size = qFromBigEndian<quint32>(stream.bytes.constData() + 10);
-    const auto data = stream.bytes.mid(14);
+  for (const auto &packet : stream.packets()) {
+    QVERIFY(packet.size() >= 14);
+    QCOMPARE(packet.first(4), QByteArray("DCLP"));
+    const auto id = static_cast<ClipboardID>(packet[4]);
+    const auto sequence = qFromBigEndian<quint32>(packet.constData() + 5);
+    const auto mark = static_cast<uint8_t>(packet[9]);
+    const auto size = qFromBigEndian<quint32>(packet.constData() + 10);
+    const auto data = packet.mid(14);
     QCOMPARE(data.size(), static_cast<qsizetype>(size));
     QCOMPARE(sequence, id == 0 ? 7u : 8u);
     if (mark == ChunkType::DataStart) {
@@ -798,6 +887,102 @@ void OutputSchedulingTests::clipboardChunksAreBoundedAndTransfersStaySerialized(
   }
   QCOMPARE(activeId, kClipboardEnd);
   QCOMPARE(completed, (QList<int>{0, 1}));
+}
+
+void OutputSchedulingTests::largeClipboardUsesOneQueueEntryAndPreservesPaste()
+{
+  RecordingEventQueue events;
+  BufferedStream stream;
+  PacketStreamFilter filter(&events, &stream, false);
+  stream.makeBusy();
+  constexpr size_t size = 16 * 1024 * 1024;
+  auto payload = std::make_shared<const std::string>(size, 'x');
+  std::weak_ptr<const std::string> held = payload;
+  StreamChunker::sendClipboard(&filter, std::move(payload), 0, 7);
+  QCOMPARE(filter.outputStats().peakQueueDepth, 1u);
+  QVERIFY(events.posted.empty());
+  QVERIFY(stream.bytes.isEmpty());
+  QVERIFY(!held.expired());
+
+  stream.completeOutput(events, false);
+  stream.completeOutput(events, false);
+  const auto move = position(3, 42);
+  const auto paste = message(kMsgDKeyDown1_1, 0x76, KeyModifierControl, 0x2f);
+  write(filter, move);
+  write(filter, paste);
+  stream.completeOutput(events, false);
+  QCOMPARE(stream.packets().last(), move);
+  for (int i = 0; i < 1030 && filter.hasPendingOutput(); ++i)
+    stream.completeOutput(events);
+  QVERIFY(!filter.hasPendingOutput());
+  QVERIFY(held.expired());
+  const auto packets = stream.packets();
+  QCOMPARE(packets.size(), 1028);
+  QCOMPARE(packets.first(), clipboard(ChunkType::DataStart, std::to_string(size)));
+  const auto expected = clipboard(ChunkType::DataChunk, std::string(16 * 1024, 'x'));
+  QCOMPARE(packets.count(expected), 1024);
+  QCOMPARE(packets.at(2), move);
+  QCOMPARE(packets.at(packets.size() - 2), clipboard(ChunkType::DataEnd, ""));
+  QCOMPARE(packets.last(), paste);
+}
+
+void OutputSchedulingTests::clipboardCancellationReleasesPayload_data()
+{
+  QTest::addColumn<int>("reason");
+  QTest::newRow("shutdown") << 0;
+  QTest::newRow("disconnect") << 1;
+  QTest::newRow("failed write") << 2;
+  QTest::newRow("destroy") << 3;
+}
+
+void OutputSchedulingTests::clipboardCancellationReleasesPayload()
+{
+  QFETCH(int, reason);
+  RecordingEventQueue events;
+  BufferedStream stream;
+  auto filter = std::make_unique<PacketStreamFilter>(&events, &stream, false);
+  auto data = std::make_shared<const std::string>(128 * 1024, 'y');
+  std::weak_ptr<const std::string> held = data;
+  StreamChunker::sendClipboard(filter.get(), data, 0, 7);
+  StreamChunker::sendClipboard(filter.get(), std::move(data), 1, 8);
+  stream.completeOutput(events, false);
+  QVERIFY(!held.expired());
+  QVERIFY(!events.timers.empty());
+  const auto before = stream.bytes;
+  if (reason == 0)
+    filter->shutdownOutput();
+  else if (reason == 3)
+    filter.reset();
+  else
+    events.dispatchEvent(
+        Event(reason == 1 ? EventTypes::SocketDisconnected : EventTypes::StreamOutputError, stream.getEventTarget())
+    );
+  QVERIFY(held.expired());
+  QVERIFY(events.timers.empty());
+  stream.completeOutput(events);
+  QCOMPARE(stream.bytes, before);
+}
+
+void OutputSchedulingTests::clipboardFlushDrainsEmptyAndPartialTransfers()
+{
+  RecordingEventQueue events;
+  BufferedStream stream;
+  PacketStreamFilter filter(&events, &stream, false);
+  StreamChunker::sendClipboard(&filter, std::make_shared<const std::string>(), 0, 7);
+  StreamChunker::sendClipboard(&filter, std::make_shared<const std::string>("xyz"), 1, 8);
+  stream.completeOutput(events, false);
+  filter.flush();
+  QVERIFY(!filter.hasPendingOutput());
+  QVERIFY(events.timers.empty());
+  const QList<QByteArray> expected{
+      clipboard(ChunkType::DataStart, "0"),
+      clipboard(ChunkType::DataChunk, ""),
+      clipboard(ChunkType::DataEnd, ""),
+      clipboard(ChunkType::DataStart, "3", 1, 8),
+      clipboard(ChunkType::DataChunk, "xyz", 1, 8),
+      clipboard(ChunkType::DataEnd, "", 1, 8)
+  };
+  QCOMPARE(stream.packets(), expected);
 }
 
 void OutputSchedulingTests::reportsCompletionOnlyWhenAllScheduledOutputIsDrained()
@@ -842,6 +1027,11 @@ void OutputSchedulingTests::coalescesLargeBurstToOneFinalPosition()
   QVERIFY(stream.bytes.isEmpty());
   stream.drainOutput(events);
   QCOMPARE(stream.packets(), (QList<QByteArray>{position(9999, 9999)}));
+  const auto stats = filter.outputStats();
+  QCOMPARE(stats.peakQueueDepth, 1u);
+  QCOMPARE(stats.coalescedPositions, 9999u);
+  QCOMPARE(stats.queuedMovesSent, 1u);
+  QCOMPARE(stats.priorityPasses, 0u);
 }
 
 void OutputSchedulingTests::coalescesMotionDuringLargeClipboardBacklog()

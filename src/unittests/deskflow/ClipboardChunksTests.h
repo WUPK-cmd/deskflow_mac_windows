@@ -14,9 +14,8 @@ class ClipboardChunksTests : public QObject
 private Q_SLOTS:
   // Test are run in order top to bottom
   void initTestCase();
-  void startFormatData();
-  void formatDataChunk();
-  void endFormatData();
+  void encodedPacketMatchesProtocol_data();
+  void encodedPacketMatchesProtocol();
   void assembleAllowsDataAtExpectedSizeAndLimit();
   void assembleRejectsDataBeyondExpectedSize();
   void assembleRefusesExpectedSizeBeyondLimit();

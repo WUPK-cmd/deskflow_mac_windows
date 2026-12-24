@@ -13,6 +13,9 @@
 #include <QSet>
 #include <QTimer>
 
+#include <algorithm>
+#include <utility>
+
 namespace deskflow::gui {
 
 bool NetworkMonitor::isVirtualInterface(const QString &interfaceName)
@@ -54,12 +57,7 @@ void NetworkMonitor::stopMonitoring()
 
 QStringList NetworkMonitor::validAddresses()
 {
-  QList<QHostAddress> physicalIP4;
-  QList<QHostAddress> physicalIP6;
-  QList<QHostAddress> virtualIP4;
-  QList<QHostAddress> virtualIP6;
-  QSet<QHostAddress> uniqueAddresses;
-
+  QList<Candidate> candidates;
   const auto allInterfaces = QNetworkInterface::allInterfaces();
   for (const auto &interface : allInterfaces) {
     if (!(interface.flags() & QNetworkInterface::IsUp) || !(interface.flags() & QNetworkInterface::IsRunning) ||
@@ -69,7 +67,9 @@ QStringList NetworkMonitor::validAddresses()
 
     const bool isP2P = (interface.flags() & QNetworkInterface::IsPointToPoint);
     const bool isVirtualType = interface.type() == QNetworkInterface::Virtual;
-    const bool isVirtual = isVirtualInterface(interface.humanReadableName()) || isP2P || isVirtualType;
+    const bool isVirtual = isVirtualInterface(interface.humanReadableName()) || isVirtualInterface(interface.name()) ||
+                           isP2P || isVirtualType;
+    const bool isWired = !isVirtual && interface.type() == QNetworkInterface::Ethernet;
     const auto addressEntries = interface.addressEntries();
     // link-local is only worth offering when it's a physical interface's only address, e.g. a direct ethernet cable
     const bool hasNonLinkLocal = std::ranges::any_of(addressEntries, [](const QNetworkAddressEntry &entry) {
@@ -80,58 +80,43 @@ QStringList NetworkMonitor::validAddresses()
     for (const auto &entry : addressEntries) {
       const QHostAddress address = entry.ip();
 
-      if (address.isLoopback() || (skipLinkLocal && address.isLinkLocal()) || uniqueAddresses.contains(address)) {
+      if (address.isNull() || address.isLoopback() || (skipLinkLocal && address.isLinkLocal()))
         continue;
-      }
-
-      uniqueAddresses.insert(address);
-
-      if (address.protocol() == QHostAddress::IPv6Protocol) {
-        if (isVirtual)
-          virtualIP6.append(address);
-        else
-          physicalIP6.append(address);
-      } else {
-        if (isVirtual)
-          virtualIP4.append(address);
-        else
-          physicalIP4.append(address);
-      }
+      candidates.append(Candidate{address, isVirtual, isWired});
     }
   }
+  return orderedAddresses(std::move(candidates));
+}
 
-  std::ranges::sort(physicalIP4, [](const QHostAddress &a, const QHostAddress &b) {
-    if (a.isPrivateUse() != b.isPrivateUse())
-      return a.isPrivateUse();
-    if (a.isLinkLocal() != b.isLinkLocal())
-      return a.isLinkLocal();
-    return a.toIPv4Address() < b.toIPv4Address();
+QStringList NetworkMonitor::orderedAddresses(QList<Candidate> candidates)
+{
+  // Change suggestions only. Never rebind an active socket or change a user's
+  // explicit interface. Prefer Ethernet among equally usable LAN addresses.
+  std::ranges::sort(candidates, [](const Candidate &a, const Candidate &b) {
+    if (a.address.protocol() != b.address.protocol())
+      return a.address.protocol() == QHostAddress::IPv4Protocol;
+    if (a.isVirtual != b.isVirtual)
+      return !a.isVirtual;
+    if (a.address.isLinkLocal() != b.address.isLinkLocal())
+      return !a.address.isLinkLocal();
+    if (a.address.isPrivateUse() != b.address.isPrivateUse())
+      return a.address.isPrivateUse();
+    if (a.isWired != b.isWired)
+      return a.isWired;
+    if (a.address.protocol() == QHostAddress::IPv4Protocol)
+      return a.address.toIPv4Address() < b.address.toIPv4Address();
+    return a.address.toString() < b.address.toString();
   });
 
-  std::ranges::sort(virtualIP4, [](const QHostAddress &a, const QHostAddress &b) {
-    return a.toIPv4Address() < b.toIPv4Address();
-  });
-
-  std::ranges::sort(physicalIP6, [](const QHostAddress &a, const QHostAddress &b) {
-    if (a.isPrivateUse() != b.isPrivateUse())
-      return a.isPrivateUse();
-    if (a.isLinkLocal() != b.isLinkLocal())
-      return a.isLinkLocal();
-    return a.toString() < b.toString();
-  });
-
-  std::ranges::sort(virtualIP6, [](const QHostAddress &a, const QHostAddress &b) {
-    return a.toString() < b.toString();
-  });
-
-  auto result = physicalIP4;
-  result.append(virtualIP4);
-  result.append(physicalIP6);
-  result.append(virtualIP6);
-
+  // Deduplicate after sorting so an earlier virtual adapter cannot hide a
+  // physical address with the same IP.
+  QSet<QHostAddress> uniqueAddresses;
   QStringList ipList;
-  for (const auto &host : result) {
-    ipList.append(host.toString());
+  for (const auto &candidate : std::as_const(candidates)) {
+    if (!uniqueAddresses.contains(candidate.address)) {
+      uniqueAddresses.insert(candidate.address);
+      ipList.append(candidate.address.toString());
+    }
   }
   return ipList;
 }

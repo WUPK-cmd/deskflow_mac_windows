@@ -14,11 +14,11 @@
 #include "deskflow/KeyTypes.h"
 
 #include <bitset>
+#include <memory>
 
 class Client;
 class ClientInfo;
 class EventQueueTimer;
-class IClipboard;
 namespace deskflow {
 class IStream;
 }
@@ -51,7 +51,7 @@ public:
 
   void onInfoChanged();
   bool onGrabClipboard(ClipboardID);
-  void onClipboardChanged(ClipboardID, const IClipboard *);
+  void onClipboardChanged(ClipboardID, std::shared_ptr<const std::string>);
 
   //@}
 

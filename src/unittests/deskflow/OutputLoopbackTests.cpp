@@ -9,6 +9,7 @@
 #include "deskflow/PacketStreamFilter.h"
 #include "deskflow/ProtocolTypes.h"
 #include "deskflow/ProtocolUtil.h"
+#include "deskflow/StreamChunker.h"
 #include "net/FingerprintDatabase.h"
 #include "net/NetworkAddress.h"
 #include "net/SecureSocket.h"
@@ -232,14 +233,7 @@ void OutputLoopbackTests::realTcpStreamPreservesClipboardAndInputOrdering()
   payload[0] = '\0';
   payload[16 * 1024 - 1] = '\xff';
   payload[16 * 1024] = '\0';
-  auto declaredSize = std::to_string(payload.size());
-  ProtocolUtil::writef(&stream, kMsgDClipboard, 0, 7, ChunkType::DataStart, &declaredSize);
-  for (size_t offset = 0; offset < payload.size(); offset += 16 * 1024) {
-    auto chunk = payload.substr(offset, 16 * 1024);
-    ProtocolUtil::writef(&stream, kMsgDClipboard, 0, 7, ChunkType::DataChunk, &chunk);
-  }
-  const std::string empty;
-  ProtocolUtil::writef(&stream, kMsgDClipboard, 0, 7, ChunkType::DataEnd, &empty);
+  StreamChunker::sendClipboard(&stream, std::make_shared<const std::string>(payload), 0, 7);
   for (int i = 0; i < 100; ++i)
     ProtocolUtil::writef(&stream, kMsgDMouseMove, 100 + i, 200 + i);
   ProtocolUtil::writef(&stream, kMsgDKeyDown1_1, 0x76, KeyModifierControl, 0x2f);
@@ -409,14 +403,7 @@ void OutputLoopbackTests::pausedReceiverPreservesPriorityAndBulkPacing()
   peer->setReadBufferSize(1024);
 
   const std::string payload(512 * 1024, 'Z');
-  const auto declaredSize = std::to_string(payload.size());
-  ProtocolUtil::writef(&stream, kMsgDClipboard, 0, 7, ChunkType::DataStart, &declaredSize);
-  for (size_t offset = 0; offset < payload.size(); offset += 16 * 1024) {
-    const auto chunk = payload.substr(offset, 16 * 1024);
-    ProtocolUtil::writef(&stream, kMsgDClipboard, 0, 7, ChunkType::DataChunk, &chunk);
-  }
-  const std::string empty;
-  ProtocolUtil::writef(&stream, kMsgDClipboard, 0, 7, ChunkType::DataEnd, &empty);
+  StreamChunker::sendClipboard(&stream, std::make_shared<const std::string>(payload), 0, 7);
   // Pause application reads while the real send thread can progress. Filtering
   // events still runs, reproducing a sender with a non-reading peer.
   QElapsedTimer paused;
@@ -426,6 +413,7 @@ void OutputLoopbackTests::pausedReceiverPreservesPriorityAndBulkPacing()
     QTest::qWait(1);
   }
   QVERIFY2(stream.hasPendingOutput(), "bulk was entirely fed into TCP/TLS during the paused receiver interval");
+  ProtocolUtil::writef(&stream, kMsgDKeyUp, kKeyControl_L, 0, 0x1d);
   ProtocolUtil::writef(&stream, kMsgCInfoAck);
   const std::string frame(deskflow::Microphone::kFrameBytes, '\0');
   if (tls)
@@ -439,6 +427,10 @@ void OutputLoopbackTests::pausedReceiverPreservesPriorityAndBulkPacing()
   ProtocolUtil::writef(&stream, kMsgDMouseRelMove, 5, 6);
   ProtocolUtil::writef(&stream, kMsgDKeyDown1_1, 0x76, KeyModifierControl, 0x2f);
   ProtocolUtil::writef(&stream, kMsgCKeepAlive);
+  if (tls) {
+    ProtocolUtil::writef(&stream, deskflow::Microphone::kAckMessage);
+    ProtocolUtil::writef(&stream, deskflow::Microphone::kAckMessage);
+  }
   ProtocolUtil::writef(&stream, kMsgCLeave);
 
   QByteArray buffered;
@@ -465,6 +457,7 @@ void OutputLoopbackTests::pausedReceiverPreservesPriorityAndBulkPacing()
   int microphone = -1;
   int lastMotion = -1;
   int heartbeat = -1;
+  int earlyAcks = 0;
   int paste = -1;
   for (qsizetype i = 0; i < packets.size(); ++i) {
     const auto &packet = packets[i];
@@ -476,6 +469,9 @@ void OutputLoopbackTests::pausedReceiverPreservesPriorityAndBulkPacing()
     } else if (packet.startsWith("DMIC")) {
       microphone = int(i);
       QCOMPARE(packet.mid(8), QByteArray::fromStdString(frame));
+    } else if (packet == "CMIA") {
+      QVERIFY(end < 0);
+      ++earlyAcks;
     } else if (packet.startsWith("CALV")) {
       heartbeat = int(i);
     } else if (packet.startsWith("DKDN") && qFromBigEndian<quint16>(packet.constData() + 6) == KeyModifierControl) {
@@ -494,8 +490,9 @@ void OutputLoopbackTests::pausedReceiverPreservesPriorityAndBulkPacing()
     QVERIFY(microphone >= 0 && microphone < typing);
   QVERIFY(typing >= 0 && typing < end);
   QVERIFY(heartbeat >= 0 && heartbeat < end);
+  QCOMPARE(earlyAcks, tls ? 2 : 0);
   QVERIFY(paste > end);
-  QCOMPARE(controls, (QList<QByteArray>{"CIAK", "DKDN", "DMDN", "DMMV", "DMMV", "DMUP", "DMWM", "DMRM"}));
+  QCOMPARE(controls, (QList<QByteArray>{"DKUP", "CIAK", "DKDN", "DMDN", "DMMV", "DMMV", "DMUP", "DMWM", "DMRM"}));
   stream.close();
   events.drain();
 }

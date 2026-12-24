@@ -297,6 +297,8 @@ class FlowStream : public deskflow::IStream
 {
 public:
   std::string output;
+  std::weak_ptr<const std::string> snapshots[kClipboardEnd];
+  std::weak_ptr<const Clipboard> contents[kClipboardEnd];
   void close() override
   {
   }
@@ -337,6 +339,13 @@ public:
   FlowPeer(const std::string &name, FlowStream *stream, Server *server, IEventQueue *events)
       : ClientProxy1_6(name, stream, server, events)
   {
+  }
+  void setClipboardSnapshot(ClipboardID id, const ClipboardSnapshot &snapshot) override
+  {
+    auto *stream = static_cast<FlowStream *>(getStream());
+    stream->snapshots[id] = snapshot.bytes();
+    stream->contents[id] = snapshot.contents();
+    ClientProxy1_6::setClipboardSnapshot(id, snapshot);
   }
   void getShape(int32_t &x, int32_t &y, int32_t &w, int32_t &h) const override
   {
@@ -411,6 +420,8 @@ private Q_SLOTS:
   void offlineLoopDoesNotBlockNextCrossing();
   void skipsOfflineNeighbor();
   void unavailableDisplayDoesNotHideCurrentCursor();
+  void disconnectRestoresPrimaryAndAllowsReentry();
+  void disconnectCancelsPendingEdgeSwitch();
   void repeatedCrossingsReuseOnlyUnchangedNativeClipboard();
   void delayedBottomSwitchFollowsPointerAndCancelsOnRetreat();
   void diagonalReturn_data();
@@ -526,6 +537,45 @@ void ServerClipboardFlowTests::unavailableDisplayDoesNotHideCurrentCursor()
   QCOMPARE(flow.platform->warpX, 95);
 }
 
+void ServerClipboardFlowTests::disconnectRestoresPrimaryAndAllowsReentry()
+{
+  ServerFlow flow;
+  QVERIFY(flow.config.connect("primary", Direction::Right, 0, 1, "peer", 0, 1));
+  auto *peer = flow.addPeer("peer");
+  for (int i = 0; i < 20; ++i) {
+    flow.move(EventTypes::PrimaryComputerMotionOnPrimary, 99, 45);
+    QCOMPARE(occurrences(peer->output, "CINN"), size_t(1));
+    flow.platform->warpX = flow.platform->warpY = -1;
+    const auto failure = i % 2 ? EventTypes::StreamOutputError : EventTypes::StreamInputShutdown;
+    QVERIFY(flow.events.dispatchEvent(Event(failure, peer->getEventTarget())));
+    flow.events.drain();
+    QCOMPARE(flow.platform->warpX, 50);
+    QCOMPARE(flow.platform->warpY, 50);
+    peer = flow.addPeer("peer");
+  }
+  flow.move(EventTypes::PrimaryComputerMotionOnPrimary, 99, 45);
+  QCOMPARE(occurrences(peer->output, "CINN"), size_t(1));
+}
+
+void ServerClipboardFlowTests::disconnectCancelsPendingEdgeSwitch()
+{
+  ServerFlow flow;
+  QVERIFY(flow.config.connect("primary", Direction::Right, 0, 1, "peer", 0, 1));
+  QVERIFY(flow.config.addOption("", kOptionComputerSwitchDelay, 200));
+  QVERIFY(flow.server->setConfig(flow.config));
+  auto *peer = flow.addPeer("peer");
+  flow.move(EventTypes::PrimaryComputerMotionOnPrimary, 99, 45);
+  QCOMPARE(occurrences(peer->output, "CINN"), size_t(0));
+  QVERIFY(flow.events.dispatchEvent(Event(EventTypes::StreamInputShutdown, peer->getEventTarget())));
+  flow.events.drain();
+  auto *replacement = flow.addPeer("peer");
+  QVERIFY(flow.events.dispatchEvent(Event(EventTypes::Timer, flow.server.get())));
+  QCOMPARE(occurrences(replacement->output, "CINN"), size_t(0));
+  flow.move(EventTypes::PrimaryComputerMotionOnPrimary, 99, 46);
+  QVERIFY(flow.events.dispatchEvent(Event(EventTypes::Timer, flow.server.get())));
+  QCOMPARE(occurrences(replacement->output, "CINN"), size_t(1));
+}
+
 void ServerClipboardFlowTests::diagonalReturn_data()
 {
   QTest::addColumn<int>("side");
@@ -634,12 +684,21 @@ void ServerClipboardFlowTests::repeatedCrossingsReuseOnlyUnchangedNativeClipboar
   QCOMPARE(occurrences(peer->output, "COUT"), size_t(20));
   QCOMPARE(occurrences(peer->output, "startup-copy"), size_t(2));
   QCOMPARE(flow.platform->reads, 1);
+  QVERIFY(!peer->snapshots[0].expired());
+  QCOMPARE(peer->snapshots[0].lock().get(), peer->snapshots[1].lock().get());
+  QCOMPARE(peer->contents[0].lock().get(), peer->contents[1].lock().get());
+  const auto previous = peer->snapshots[0];
+  const auto previousContents = peer->contents[0];
 
   setText(flow.platform->contents, "new-copy");
   ++flow.platform->generation;
   flow.move(EventTypes::PrimaryComputerMotionOnPrimary, 99, 50);
   QCOMPARE(flow.platform->reads, 2);
   QCOMPARE(occurrences(peer->output, "new-copy"), size_t(2));
+  QVERIFY(previous.expired());
+  QVERIFY(previousContents.expired());
+  QVERIFY(!peer->snapshots[0].expired());
+  QCOMPARE(peer->snapshots[0].lock().get(), peer->snapshots[1].lock().get());
 }
 
 void ServerClipboardFlowTests::delayedBottomSwitchFollowsPointerAndCancelsOnRetreat()

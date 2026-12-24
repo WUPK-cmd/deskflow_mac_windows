@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "arch/Arch.h"
 #include "base/Log.h"
 
 #include <QObject>
@@ -17,6 +18,8 @@ class ClientProxyTests : public QObject
 private Q_SLOTS:
   void initTestCase();
   void microphoneRequiresPinnedPeerAndOptIn();
+  void microphoneKeepsOnlyFreshFrames();
+  void microphoneWaitsForWritableStreamAndTwoAcks();
   void closeQueuesMessageWithoutWaitingForPeer();
   void keyDown_data();
   void keyDown();
@@ -26,5 +29,6 @@ private Q_SLOTS:
   void keyUp();
 
 private:
+  Arch m_arch;
   Log m_log;
 };

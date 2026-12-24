@@ -6,15 +6,13 @@
 
 #pragma once
 
-#include "deskflow/Chunk.h"
 #include "deskflow/ClipboardTypes.h"
 #include "deskflow/ProtocolTypes.h"
 
 #include <cstddef>
 #include <string>
 #include <string_view>
-
-constexpr static auto s_clipboardChunkMetaSize = 7;
+#include <vector>
 
 namespace deskflow {
 class IStream;
@@ -26,21 +24,15 @@ struct ClipboardChunkAssemblyState
   bool active = false;
 };
 
-class ClipboardChunk : public Chunk
+class ClipboardChunk
 {
 public:
-  explicit ClipboardChunk(size_t size);
-
-  static ClipboardChunk *start(ClipboardID id, uint32_t sequence, const std::string &size);
-  static ClipboardChunk *data(ClipboardID id, uint32_t sequence, std::string_view data);
-  static ClipboardChunk *end(ClipboardID id, uint32_t sequence);
+  static std::vector<uint8_t> encode(ClipboardID id, uint32_t sequence, uint8_t mark, std::string_view data);
 
   static TransferState assemble(
       deskflow::IStream *stream, std::string &dataCached, ClipboardID &id, uint32_t &sequence,
       ClipboardChunkAssemblyState &state, size_t maxDataSize
   );
-
-  static void send(deskflow::IStream *stream, void *data);
 
   static size_t getExpectedSize(const ClipboardChunkAssemblyState &state)
   {

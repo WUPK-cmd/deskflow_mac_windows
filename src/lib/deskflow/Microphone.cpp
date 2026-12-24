@@ -136,7 +136,7 @@ public:
   std::mutex mutex;
   Route route = Route::Muted;
   unsigned routeRevision = 0;
-  QByteArray frame;
+  FrameSlot frame;
 
 protected:
   void run() override
@@ -172,7 +172,7 @@ protected:
         switched = revision != routeRevision;
         revision = routeRevision;
         if (!source && current == Route::Local)
-          pcm.swap(frame);
+          pcm = frame.take();
       }
       if (switched) {
         sink.reset();
@@ -205,7 +205,7 @@ protected:
       if (revision != routeRevision)
         return;
       if (current == Route::Remote) {
-        frame = std::move(pcm);
+        frame.put(std::move(pcm));
       } else if (current == Route::Local && output && sink.bytesFree() >= outputBytes) {
         const auto data = decodeFrame(pcm, m_outputFormat);
         output->write(data);
@@ -279,17 +279,16 @@ void Microphone::setRoute(Route route)
 QByteArray Microphone::takeFrame()
 {
   const std::lock_guard lock(m_worker->mutex);
-  QByteArray frame;
   if (m_worker->route == Route::Remote)
-    frame.swap(m_worker->frame);
-  return frame;
+    return m_worker->frame.take();
+  return {};
 }
 
 void Microphone::receiveFrame(QByteArray frame)
 {
   const std::lock_guard lock(m_worker->mutex);
   if (m_worker->route == Route::Local && frame.size() == kFrameBytes)
-    m_worker->frame = std::move(frame);
+    m_worker->frame.put(std::move(frame));
 }
 #else
 class Microphone::Worker

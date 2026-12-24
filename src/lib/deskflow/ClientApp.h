@@ -27,7 +27,7 @@ class ClientApp : public App
 {
 public:
   explicit ClientApp(IEventQueue *events, const QString &processName = QString());
-  ~ClientApp() override = default;
+  ~ClientApp() override;
 
   //
   // IApp overrides
@@ -54,7 +54,6 @@ public:
   //
   deskflow::Computer *openClientComputer();
   void closeClientComputer(deskflow::Computer *computer);
-  void handleClientRestart(const Event &, EventQueueTimer *vtimer);
   void scheduleClientRestart(double retryTime);
   void handleClientConnected();
   void handleClientFailed(const Event &e);
@@ -85,6 +84,8 @@ public:
   double retryTime() const;
 
 private:
+  friend class ClientAppTests;
+  void cancelClientRestart();
   ISocketFactory *getSocketFactory() const;
   NetworkAddress &getCurrentServerAddress();
   void tryNextServer();
@@ -96,4 +97,6 @@ private:
   size_t m_currentServerIndex = 0;
   size_t m_lastServerAddressIndex = 0;
   uint m_retryCount = 0;
+  EventQueueTimer *m_restartTimer = nullptr;
+  uint64_t m_restartGeneration = 0;
 };
