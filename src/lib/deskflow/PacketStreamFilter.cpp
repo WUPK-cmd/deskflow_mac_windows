@@ -8,6 +8,7 @@
 #include "deskflow/PacketStreamFilter.h"
 #include "base/IEventQueue.h"
 #include "deskflow/KeyTypes.h"
+#include "deskflow/Microphone.h"
 #include "deskflow/ProtocolTypes.h"
 
 #include <cstring>
@@ -132,6 +133,18 @@ bool PacketStreamFilter::isPriorityInput(const uint8_t *data, uint32_t count)
 {
   if (count < 4)
     return false;
+
+  // Hide/show must stay ordered with pointer events on both sides of a
+  // switch. Neither needs to wait for the remaining chunks of an image.
+  if (memcmp(data, kMsgCEnter, 4) == 0 || memcmp(data, kMsgCLeave, 4) == 0)
+    return true;
+
+  // A microphone frame queued behind a paced clipboard would also hold
+  // every subsequent mouse move there. Keep frames in input order, after
+  // entry and any paste, but ahead of trailing unsent clipboard chunks.
+  if (count == 8 + deskflow::Microphone::kFrameBytes && memcmp(data, deskflow::Microphone::kFrameMessage, 4) == 0)
+    return true;
+
   if (memcmp(data, kMsgDMouseMove, 4) == 0 || memcmp(data, kMsgDMouseRelMove, 4) == 0 ||
       memcmp(data, kMsgDMouseDown, 4) == 0 || memcmp(data, kMsgDMouseUp, 4) == 0 ||
       memcmp(data, kMsgDMouseWheel, 4) == 0)

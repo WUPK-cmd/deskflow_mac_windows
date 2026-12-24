@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 
 namespace deskflow::platform {
 
@@ -95,6 +96,30 @@ inline bool isAsyncKeyDown(int16_t state)
 {
   return (static_cast<uint16_t>(state) & 0x8000u) != 0;
 }
+
+class WindowsPointerState
+{
+public:
+  void warp(int32_t x, int32_t y)
+  {
+    m_x = x;
+    m_y = y;
+  }
+
+  std::pair<int32_t, int32_t> motion(int32_t x, int32_t y, bool onComputer)
+  {
+    const auto delta = std::pair{x - m_x, y - m_y};
+    // The Windows hook consumes relayed motion. Queued samples are all
+    // relative to the frozen cursor, even before PRE_WARP is processed.
+    if (onComputer)
+      warp(x, y);
+    return delta;
+  }
+
+private:
+  int32_t m_x = 0;
+  int32_t m_y = 0;
+};
 
 class WindowsPhysicalKeyState
 {

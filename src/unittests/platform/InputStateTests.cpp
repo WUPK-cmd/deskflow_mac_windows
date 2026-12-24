@@ -14,6 +14,20 @@
 
 using namespace deskflow::platform;
 
+void InputStateTests::windowsHook_queuedMotionUsesTheFrozenCursor()
+{
+  WindowsPointerState pointer;
+  pointer.warp(960, 540);
+  // A burst already in the queue before the next PRE_WARP message.
+  for (int i = 0; i < 8; ++i)
+    QCOMPARE(pointer.motion(964, 539, false), (std::pair{4, -1}));
+  QCOMPARE(pointer.motion(962, 540, false), (std::pair{2, 0}));
+  QCOMPARE(pointer.motion(960, 540, false), (std::pair{0, 0}));
+  pointer.warp(1918, 600);
+  QCOMPARE(pointer.motion(1916, 601, true), (std::pair{-2, 1}));
+  QCOMPARE(pointer.motion(1916, 601, true), (std::pair{0, 0}));
+}
+
 void InputStateTests::wheel_smallPositiveDeltas_retainRemainder()
 {
   WheelAccumulator wheel;

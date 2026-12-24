@@ -9,6 +9,7 @@
 #pragma once
 
 #include "deskflow/PlatformComputer.h"
+#include "platform/InputState.h"
 #include "platform/MSWindowsHook.h"
 #include "platform/MSWindowsPowerManager.h"
 
@@ -224,9 +225,6 @@ private: // HACK
   // our window proc
   static LRESULT CALLBACK wndProc(HWND, UINT, WPARAM, LPARAM);
 
-  // save last position of mouse to compute next delta movement
-  void saveMousePosition(int32_t x, int32_t y);
-
   // check if it is a modifier key repeating message
   bool isModifierRepeat(KeyModifierMask oldState, KeyModifierMask state, WPARAM wParam) const;
 
@@ -277,9 +275,7 @@ private:
   // true if system appears to have multiple monitors
   bool m_multimon = false;
 
-  // last mouse position
-  int32_t m_xCursor = 0;
-  int32_t m_yCursor = 0;
+  deskflow::platform::WindowsPointerState m_pointer;
 
   // last clipboard
   uint32_t m_sequenceNumber = 0;

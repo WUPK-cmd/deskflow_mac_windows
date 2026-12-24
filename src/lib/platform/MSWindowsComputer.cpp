@@ -524,15 +524,7 @@ void MSWindowsComputer::warpCursor(int32_t x, int32_t y)
   }
 
   // save position to compute delta of next motion
-  saveMousePosition(x, y);
-}
-
-void MSWindowsComputer::saveMousePosition(int32_t x, int32_t y)
-{
-  m_xCursor = x;
-  m_yCursor = y;
-
-  LOG_VERBOSE("saved mouse position for next delta: %+d,%+d", x, y);
+  m_pointer.warp(x, y);
 }
 
 uint32_t MSWindowsComputer::registerHotKey(KeyID key, KeyModifierMask mask)
@@ -900,7 +892,7 @@ bool MSWindowsComputer::onPreDispatchPrimary(HWND, UINT message, WPARAM wParam, 
 
   case DESKFLOW_MSG_PRE_WARP: {
     // save position to compute delta of next motion
-    saveMousePosition(static_cast<int32_t>(wParam), static_cast<int32_t>(lParam));
+    m_pointer.warp(static_cast<int32_t>(wParam), static_cast<int32_t>(lParam));
 
     // we warped the mouse.  discard events until we find the
     // matching post warp event.  see warpCursorNoFlush() for
@@ -1205,44 +1197,24 @@ bool MSWindowsComputer::onMouseButton(WPARAM wParam, LPARAM lParam)
   return true;
 }
 
-// here's how mouse movements are sent across the network to a client:
-//   1. deskflow checks the mouse position on server computer
-//   2. records the delta (current x,y minus last x,y)
-//   3. records the current x,y as "last" (so we can calc delta next time)
-//   4. on the server, puts the cursor back to the center of the computer
-//      - remember the cursor is hidden on the server at this point
-//      - this actually records the current x,y as "last" a second time (it
-//      seems)
-//   5. sends the delta movement to the client (could be +1,+1 or -1,+4 for
-//   example)
 bool MSWindowsComputer::onMouseMove(int32_t mx, int32_t my)
 {
-  // compute motion delta (relative to the last known
-  // mouse position)
-  int32_t x = mx - m_xCursor;
-  int32_t y = my - m_yCursor;
-
-  LOG_VERBOSE("mouse move - motion delta: %+d=(%+d - %+d),%+d=(%+d - %+d)", x, mx, m_xCursor, y, my, m_yCursor);
-
-  // ignore if the mouse didn't move or if message posted prior
-  // to last mark change.
-  if (ignore() || (x == 0 && y == 0)) {
+  if (ignore())
     return true;
-  }
-
-  // save position to compute delta of next motion
-  saveMousePosition(mx, my);
+  const auto [x, y] = m_pointer.motion(mx, my, m_isOnComputer);
+  LOG_VERBOSE("mouse move - motion delta: %+d,%+d", x, y);
+  if (x == 0 && y == 0)
+    return true;
 
   if (m_isOnComputer) {
     // motion on primary computer
-    sendEvent(EventTypes::PrimaryComputerMotionOnPrimary, MotionInfo::alloc(m_xCursor, m_yCursor));
+    sendEvent(EventTypes::PrimaryComputerMotionOnPrimary, MotionInfo::alloc(mx, my));
   } else {
-    // the motion is on the secondary computer, so we warp mouse back to
-    // center on the server computer. if we don't do this, then the mouse
-    // will always try to return to the original entry point on the
-    // secondary computer.
-    LOG_VERBOSE("centering cursor on motion: %+d,%+d", m_xCenter, m_yCenter);
-    warpCursorNoFlush(m_xCenter, m_yCenter);
+    // The hook normally keeps the pointer centered. A redundant warp
+    // discards real motion queued between PRE_WARP and POST_WARP.
+    POINT cursor;
+    if (!getThisCursorPos(&cursor) || cursor.x != m_xCenter || cursor.y != m_yCenter)
+      warpCursorNoFlush(m_xCenter, m_yCenter);
 
     // examine the motion.  if it's about the distance
     // from the center of the computer to an edge then

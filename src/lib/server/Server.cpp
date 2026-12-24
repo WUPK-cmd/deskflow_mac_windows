@@ -28,14 +28,12 @@
 #include "server/ClientProxyUnknown.h"
 #include "server/PrimaryClient.h"
 
-#ifdef _WIN32
 #include <algorithm>
-#include <array>
-#endif
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <utility>
 
 using namespace deskflow::server;
 
@@ -470,6 +468,13 @@ void Server::switchComputer(BaseClientProxy *dst, int32_t x, int32_t y, bool for
   // stop waiting to switch
   stopSwitch();
 
+  // Keep the source coordinates if the platform temporarily refuses to leave.
+  const bool leavingPrimary = m_active == m_primaryClient;
+  if (m_active != dst && !m_active->leave()) {
+    LOG_WARN("can't leave computer");
+    return;
+  }
+
   // record new position
   m_x = x;
   m_y = y;
@@ -482,24 +487,6 @@ void Server::switchComputer(BaseClientProxy *dst, int32_t x, int32_t y, bool for
   // since that's a waste of time we skip that and just warp the
   // mouse.
   if (m_active != dst) {
-    // leave active computer
-    if (!m_active->leave()) {
-      // cannot leave computer
-      LOG_WARN("can't leave computer");
-      return;
-    }
-
-    // update the primary client's clipboards if we're leaving the
-    // primary computer.
-    if (m_active == m_primaryClient && m_enableClipboard) {
-      for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
-        const ClipboardInfo &clipboard = m_clipboards[id];
-        if (clipboard.m_clipboardOwner == getName(m_primaryClient)) {
-          onClipboardChanged(m_primaryClient, id, clipboard.m_clipboardSeqNum);
-        }
-      }
-    }
-
 #if defined(__APPLE__)
     if (dst != m_primaryClient) {
       std::string secureInputApplication = m_primaryClient->getSecureInputApp();
@@ -522,16 +509,16 @@ void Server::switchComputer(BaseClientProxy *dst, int32_t x, int32_t y, bool for
     m_active->enter(x, y, m_seqNum, m_primaryClient->getToggleMask(), forScreensaver);
     updateMicrophoneRoute();
 
-    if (m_enableClipboard) {
-      // send the clipboard data to new active computer
+    // Queue entry before reading the native clipboard. Keep refresh synchronous
+    // so a following paste cannot overtake the new clipboard contents.
+    if (m_enableClipboard && m_maximumClipboardSize > 0) {
       for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
-        if (m_clipboards[id].m_pendingCapture)
-          continue;
-        // Hackity hackity hack
-        if (m_clipboards[id].m_clipboard.marshall().size() > (m_maximumClipboardSize * 1024)) {
-          continue;
+        const auto &clipboard = m_clipboards[id];
+        if (leavingPrimary && clipboard.m_clipboardOwner == getName(m_primaryClient)) {
+          refreshClipboard(m_primaryClient, id, clipboard.m_clipboardSeqNum);
         }
-        m_active->setClipboard(id, &m_clipboards[id].m_clipboard);
+        if (!clipboard.m_pendingCapture && clipboard.m_clipboardData.size() <= getMaximumClipboardSizeBytes())
+          m_active->setClipboard(id, &clipboard.m_clipboard);
       }
     }
 
@@ -819,30 +806,21 @@ bool Server::isSwitchOkay(
 {
   LOG_VERBOSE("try to leave \"%s\" on %s", getName(m_active).c_str(), Config::dirName(dir));
 
-  // is there a neighbor?
-  if (newComputer == nullptr) {
-    // there's no neighbor.  we don't want to switch and we don't
-    // want to try to switch later.
-    LOG_VERBOSE("no neighbor %s", Config::dirName(dir));
-    stopSwitch();
-    return false;
-  }
-
   // should we switch or not?
   bool preventSwitch = false;
   bool allowSwitch = false;
 
-  // note if the switch direction has changed.  save the new
-  // direction and computer if so.
-  bool isNewDirection = (dir != m_switchDir);
-  if (isNewDirection || m_switchComputer == nullptr) {
+  // Different segments of one edge may lead to different computers.
+  const bool newTarget = dir != m_switchDir || newComputer != m_switchComputer;
+  if (newTarget) {
+    stopSwitch();
     m_switchDir = dir;
     m_switchComputer = newComputer;
   }
 
   // is this a double tap and do we care?
   if (!allowSwitch && m_switchTwoTapDelay > 0.0) {
-    if (isNewDirection || !isSwitchTwoTapStarted() || !shouldSwitchTwoTap()) {
+    if (!isSwitchTwoTapStarted() || !shouldSwitchTwoTap()) {
       // tapping a different or new edge or second tap not
       // fast enough.  prepare for second tap.
       preventSwitch = true;
@@ -855,8 +833,11 @@ bool Server::isSwitchOkay(
 
   // if waiting before a switch then prepare to switch later
   if (!allowSwitch && m_switchWaitDelay > 0.0) {
-    if (isNewDirection || !isSwitchWaitStarted()) {
+    if (!isSwitchWaitStarted()) {
       startSwitchWait(x, y);
+    } else {
+      m_switchWaitX = x;
+      m_switchWaitY = y;
     }
     preventSwitch = true;
   }
@@ -1225,6 +1206,7 @@ void Server::handleClipboardGrabbed(const Event &event, BaseClientProxy *grabber
   );
   clipboard.m_clipboardOwner = getName(grabber);
   clipboard.m_clipboardSeqNum = info->m_sequenceNumber;
+  clipboard.m_primaryGeneration = 0;
   clipboard.m_pendingCapture = true;
   if (grabber == m_primaryClient)
     m_primaryClient->cancelClipboardRetries(info->m_id);
@@ -1315,6 +1297,9 @@ void Server::handleWheelEvent(const Event &event)
 
 void Server::handleSwitchWaitTimeout()
 {
+  if (!isSwitchWaitStarted() || !m_switchComputer)
+    return;
+
   // ignore if mouse is locked to computer
   if (isLockedToComputer()) {
     LOG_VERBOSE("locked to computer");
@@ -1479,41 +1464,59 @@ void Server::handleLockCursorToComputerEvent(const Event &event)
 
 void Server::onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, uint32_t seqNum)
 {
+  if (refreshClipboard(sender, id, seqNum))
+    m_active->setClipboard(id, &m_clipboards[id].m_clipboard);
+}
+
+bool Server::refreshClipboard(const BaseClientProxy *sender, ClipboardID id, uint32_t seqNum)
+{
   ClipboardInfo &clipboard = m_clipboards[id];
 
   // ignore update if sequence number is old
   if (seqNum < clipboard.m_clipboardSeqNum) {
     LOG_INFO("ignored computer \"%s\" update of clipboard %d (mis-sequenced)", getName(sender).c_str(), id);
-    return;
+    return false;
   }
 
   // should be the expected client
   assert(sender == m_clients.find(clipboard.m_clipboardOwner)->second);
 
-  // get data
-  Clipboard captured;
-  if (!sender->getClipboard(id, &captured)) {
-    clipboard.m_pendingCapture = true;
-    return;
-  }
-  Clipboard::copy(&clipboard.m_clipboard, &captured);
-  clipboard.m_pendingCapture = false;
+  // A nonzero native counter identifies a stable snapshot. Windows and
+  // macOS expose one physical clipboard through two protocol IDs.
+  const auto *platform = m_computer->getPlatformComputer();
+  const auto generation = sender == m_primaryClient ? platform->clipboardSequenceNumber(id) : 0;
+  if (generation && generation == clipboard.m_primaryGeneration)
+    return false;
 
-  std::string data = clipboard.m_clipboard.marshall();
-  if (data.size() > m_maximumClipboardSize * 1024) {
-    LOG_WARN("not sending clipboard data, exceeds limit: %i KB", m_maximumClipboardSize);
-    return;
+  clipboard.m_primaryGeneration = 0;
+  const auto &native = m_clipboards[platform->nativeClipboardId(id)];
+  const bool reuse = generation && generation == native.m_primaryGeneration;
+  Clipboard captured;
+  if (!reuse && !sender->getClipboard(id, &captured)) {
+    clipboard.m_pendingCapture = true;
+    return false;
   }
+
+  auto data = reuse ? native.m_clipboardData : captured.marshall();
+  if (data.size() > getMaximumClipboardSizeBytes()) {
+    clipboard.m_pendingCapture = true;
+    LOG_WARN("not sending clipboard data, exceeds limit: %zu KB", m_maximumClipboardSize);
+    return false;
+  }
+  clipboard.m_pendingCapture = false;
+  if (generation && generation == platform->clipboardSequenceNumber(id))
+    clipboard.m_primaryGeneration = generation;
 
   // ignore if data hasn't changed
   if (data == clipboard.m_clipboardData) {
     LOG_DEBUG("ignored computer \"%s\" update of clipboard %d (unchanged)", clipboard.m_clipboardOwner.c_str(), id);
-    return;
+    return false;
   }
 
   // got new data
   LOG_INFO("computer \"%s\" updated clipboard %d", clipboard.m_clipboardOwner.c_str(), id);
-  clipboard.m_clipboardData = data;
+  Clipboard::copy(&clipboard.m_clipboard, reuse ? &native.m_clipboard : &captured);
+  clipboard.m_clipboardData = std::move(data);
 
   // tell all clients except the sender that the clipboard is dirty
   for (ClientList::const_iterator index = m_clients.begin(); index != m_clients.end(); ++index) {
@@ -1521,8 +1524,7 @@ void Server::onClipboardChanged(const BaseClientProxy *sender, ClipboardID id, u
     client->setClipboardDirty(id, client != sender);
   }
 
-  // send the new clipboard to the active computer
-  m_active->setClipboard(id, &clipboard.m_clipboard);
+  return true;
 }
 
 void Server::onScreensaver(bool activated)
@@ -1675,82 +1677,84 @@ bool Server::onMouseMovePrimary(int32_t x, int32_t y)
   m_xDelta = x - m_x;
   m_yDelta = y - m_y;
 
-  // save position
-  m_x = x;
-  m_y = y;
+  return moveToEdgeOrSwitch(x, y);
+}
 
-  // get computer shape
-  int32_t ax;
-  int32_t ay;
-  int32_t aw;
-  int32_t ah;
-  m_active->getShape(ax, ay, aw, ah);
-  int32_t zoneSize = getJumpZoneSize(m_active);
+bool Server::moveToEdgeOrSwitch(int32_t x, int32_t y)
+{
+  int32_t left, top, width, height;
+  m_active->getShape(left, top, width, height);
+  if (width <= 0 || height <= 0)
+    return false;
 
-  // clamp position to computer
-  int32_t xc = x;
-  int32_t yc = y;
-  if (xc < ax + zoneSize) {
-    xc = ax;
-  } else if (xc >= ax + aw - zoneSize) {
-    xc = ax + aw - 1;
-  }
-  if (yc < ay + zoneSize) {
-    yc = ay;
-  } else if (yc >= ay + ah - zoneSize) {
-    yc = ay + ah - 1;
-  }
+  const int32_t right = left + width - 1;
+  const int32_t bottom = top + height - 1;
+  m_x = std::clamp(x, left, right);
+  m_y = std::clamp(y, top, bottom);
 
-  // see if we should change computers
-  // when the cursor is in a corner, there may be a computer either
-  // horizontally or vertically.  check both directions.
+  // The primary cursor stops at its last pixel. Secondary motion already
+  // includes the distance travelled beyond the edge.
   using enum Direction;
-  auto dirh = NoDirection;
-  auto dirv = NoDirection;
-  int32_t xh = x;
-  int32_t yv = y;
-  if (x < ax + zoneSize) {
-    xh -= zoneSize;
-    dirh = Left;
-  } else if (x >= ax + aw - zoneSize) {
-    xh += zoneSize;
-    dirh = Right;
+  const auto zone = getJumpZoneSize(m_active);
+  auto horizontal = NoDirection;
+  auto vertical = NoDirection;
+  if (x < left + zone) {
+    horizontal = Left;
+    x -= zone;
+  } else if (x > right - zone) {
+    horizontal = Right;
+    x += zone;
   }
-  if (y < ay + zoneSize) {
-    yv -= zoneSize;
-    dirv = Top;
-  } else if (y >= ay + ah - zoneSize) {
-    yv += zoneSize;
-    dirv = Bottom;
+  if (y < top + zone) {
+    vertical = Top;
+    y -= zone;
+  } else if (y > bottom - zone) {
+    vertical = Bottom;
+    y += zone;
   }
-  if (dirh == NoDirection && dirv == NoDirection) {
-    // still on local computer
-    noSwitch(x, y);
+
+  // While waiting on a secondary, a motion parallel to the edge carries
+  // no overshoot. Keep tracking the entry point until the cursor retreats.
+  if (horizontal == NoDirection && vertical == NoDirection && isSwitchWaitStarted() && m_active != m_primaryClient) {
+    if (m_switchDir == Left && x == left) {
+      horizontal = Left;
+      --x;
+    } else if (m_switchDir == Right && x == right) {
+      horizontal = Right;
+      ++x;
+    } else if (m_switchDir == Top && y == top) {
+      vertical = Top;
+      --y;
+    } else if (m_switchDir == Bottom && y == bottom) {
+      vertical = Bottom;
+      ++y;
+    }
+  }
+
+  if (horizontal == NoDirection && vertical == NoDirection) {
+    noSwitch(m_x, m_y);
     return false;
   }
 
-  // check both horizontally and vertically
-  std::array<Direction, 2> dirs = {dirh, dirv};
-  std::array<int32_t, 2> xs = {xh, x};
-  std::array<int32_t, 2> ys = {y, yv};
-  for (int i = 0; i < 2; ++i) {
-    Direction dir = dirs.at(i);
-    if (dir == NoDirection) {
+  // At a corner, keep overshoot only along the crossing axis. The other
+  // coordinate must be on the source edge for partial links to match.
+  for (const auto dir : {horizontal, vertical}) {
+    if (dir == NoDirection)
       continue;
-    }
-    x = xs.at(i);
-    y = ys.at(i);
-    // get jump destination
-    BaseClientProxy *newComputer = mapToNeighbor(m_active, dir, x, y);
+    int32_t destX = dir == horizontal ? x : m_x;
+    int32_t destY = dir == vertical ? y : m_y;
+    auto *dst = mapToNeighbor(m_active, dir, destX, destY);
+    if (!dst)
+      continue;
 
-    // should we switch or not?
-    if (isSwitchOkay(newComputer, dir, x, y, xc, yc)) {
-      // switch computer
-      switchComputer(newComputer, x, y, false);
-      return true;
-    }
+    // Apply delay, double-tap and corner rules once for the selected link.
+    if (!isSwitchOkay(dst, dir, destX, destY, m_x, m_y))
+      return false;
+    switchComputer(dst, destX, destY, false);
+    return true;
   }
 
+  stopSwitch();
   return false;
 }
 
@@ -1802,127 +1806,9 @@ void Server::onMouseMoveSecondary(int32_t dx, int32_t dy)
   m_xDelta = dx;
   m_yDelta = dy;
 
-  // accumulate motion
-  m_x += dx;
-  m_y += dy;
-
-  // get computer shape
-  int32_t ax;
-  int32_t ay;
-  int32_t aw;
-  int32_t ah;
-  m_active->getShape(ax, ay, aw, ah);
-
-  // find direction of neighbor and get the neighbor
-  bool jump = true;
-  BaseClientProxy *newComputer;
-  do {
-    // clamp position to computer
-    int32_t xc = m_x;
-    int32_t yc = m_y;
-    if (xc < ax) {
-      xc = ax;
-    } else if (xc >= ax + aw) {
-      xc = ax + aw - 1;
-    }
-    if (yc < ay) {
-      yc = ay;
-    } else if (yc >= ay + ah) {
-      yc = ay + ah - 1;
-    }
-
-    Direction dir;
-    using enum Direction;
-    if (m_x < ax) {
-      dir = Left;
-    } else if (m_x > ax + aw - 1) {
-      dir = Right;
-    } else if (m_y < ay) {
-      dir = Top;
-    } else if (m_y > ay + ah - 1) {
-      dir = Bottom;
-    } else {
-      // we haven't left the computer
-      newComputer = m_active;
-      jump = false;
-
-      // if waiting and mouse is not on the border we're waiting
-      // on then stop waiting.  also if it's not on the border
-      // then arm the double tap.
-      if (m_switchComputer != nullptr) {
-        bool clearWait;
-        int32_t zoneSize = m_primaryClient->getJumpZoneSize();
-        switch (m_switchDir) {
-        case Left:
-          clearWait = (m_x >= ax + zoneSize);
-          break;
-
-        case Right:
-          clearWait = (m_x <= ax + aw - 1 - zoneSize);
-          break;
-
-        case Top:
-          clearWait = (m_y >= ay + zoneSize);
-          break;
-
-        case Bottom:
-          clearWait = (m_y <= ay + ah - 1 + zoneSize);
-          break;
-
-        default:
-          clearWait = false;
-          break;
-        }
-        if (clearWait) {
-          // still on local computer
-          noSwitch(m_x, m_y);
-        }
-      }
-
-      // skip rest of block
-      break;
-    }
-
-    // try to switch computer.  get the neighbor.
-    newComputer = mapToNeighbor(m_active, dir, m_x, m_y);
-
-    // see if we should switch
-    if (!isSwitchOkay(newComputer, dir, m_x, m_y, xc, yc)) {
-      newComputer = m_active;
-      jump = false;
-    }
-  } while (false);
-
-  if (jump) {
-    int32_t newX = m_x;
-    int32_t newY = m_y;
-
-    // switch computers
-    switchComputer(newComputer, newX, newY, false);
-  } else {
-    // same computer.  clamp mouse to edge.
-    m_x = xOld + dx;
-    m_y = yOld + dy;
-    if (m_x < ax) {
-      m_x = ax;
-      LOG_VERBOSE("clamp to left of \"%s\"", getName(m_active).c_str());
-    } else if (m_x > ax + aw - 1) {
-      m_x = ax + aw - 1;
-      LOG_VERBOSE("clamp to right of \"%s\"", getName(m_active).c_str());
-    }
-    if (m_y < ay) {
-      m_y = ay;
-      LOG_VERBOSE("clamp to top of \"%s\"", getName(m_active).c_str());
-    } else if (m_y > ay + ah - 1) {
-      m_y = ay + ah - 1;
-      LOG_VERBOSE("clamp to bottom of \"%s\"", getName(m_active).c_str());
-    }
-
-    // warp cursor if it moved.
-    if (m_x != xOld || m_y != yOld) {
-      LOG_VERBOSE("move on %s to %d,%d", getName(m_active).c_str(), m_x, m_y);
-      m_active->mouseMove(m_x, m_y);
-    }
+  if (!moveToEdgeOrSwitch(xOld + dx, yOld + dy) && (m_x != xOld || m_y != yOld)) {
+    LOG_VERBOSE("move on %s to %d,%d", getName(m_active).c_str(), m_x, m_y);
+    m_active->mouseMove(m_x, m_y);
   }
 }
 
@@ -2074,14 +1960,12 @@ void Server::removeOldClient(BaseClientProxy *client)
 
 void Server::forceLeaveClient(const BaseClientProxy *client)
 {
+  if (m_switchComputer == client || m_active == client)
+    stopSwitch();
+
   if (const auto *active = (m_activeSaver != nullptr) ? m_activeSaver : m_active; active == client) {
     // record new position (center of primary computer)
     m_primaryClient->getCursorCenter(m_x, m_y);
-
-    // stop waiting to switch to this client
-    if (active == m_switchComputer) {
-      stopSwitch();
-    }
 
     // don't notify active computer since it has probably already
     // disconnected.

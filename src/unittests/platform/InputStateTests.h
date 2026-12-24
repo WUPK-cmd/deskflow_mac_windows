@@ -29,6 +29,7 @@ private Q_SLOTS:
   void buttons_invalidIndex_isIgnored();
   void windowsAsyncState_usesHighBit_data();
   void windowsAsyncState_usesHighBit();
+  void windowsHook_queuedMotionUsesTheFrozenCursor();
   void windowsHook_localKeyUp_overridesPreEventAsyncState();
   void windowsHook_localDownAndRepeat_keepCurrentTransition();
   void windowsHook_suppressedHeldKey_survivesRefresh_data();

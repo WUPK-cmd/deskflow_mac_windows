@@ -18,6 +18,8 @@ private Q_SLOTS:
   void modifiedKeysRemainClipboardBarriers();
   void heartbeatBypassesQueuedPasteBarrier();
   void bulkFeedWaitsForTimerWhileInputRemainsImmediate();
+  void microphoneDoesNotTrapMotionBehindClipboard();
+  void rapidReentryDoesNotWaitForClipboardOrKeypress();
   void destructionCancelsBulkTimer();
   void terminationCancelsBulkTimer_data();
   void terminationCancelsBulkTimer();

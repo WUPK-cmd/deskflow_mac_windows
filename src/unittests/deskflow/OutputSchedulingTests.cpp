@@ -6,6 +6,7 @@
 #include "MockEventQueue.h"
 #include "deskflow/ClipboardChunk.h"
 #include "deskflow/KeyTypes.h"
+#include "deskflow/Microphone.h"
 #include "deskflow/PacketStreamFilter.h"
 #include "deskflow/ProtocolTypes.h"
 #include "deskflow/ProtocolUtil.h"
@@ -300,9 +301,9 @@ void OutputSchedulingTests::prioritizesPositionBeforeTrailingClipboardPackets()
 void OutputSchedulingTests::respectsControlBarriers_data()
 {
   QTest::addColumn<QByteArray>("barrier");
-  QTest::addColumn<bool>("dragging");
-  QTest::newRow("enter") << message(kMsgCEnter, 1, 2, 3, 0) << false;
-  QTest::newRow("leave") << message(kMsgCLeave) << false;
+  QTest::addColumn<bool>("overtakesClipboard");
+  QTest::newRow("enter") << message(kMsgCEnter, 1, 2, 3, 0) << true;
+  QTest::newRow("leave") << message(kMsgCLeave) << true;
   QTest::newRow("clipboard ownership") << message(kMsgCClipboard, 0, 7) << false;
 }
 
@@ -406,6 +407,50 @@ void OutputSchedulingTests::bulkFeedWaitsForTimerWhileInputRemainsImmediate()
   QCOMPARE(stream.packets(), (QList<QByteArray>{first, typing, second}));
 }
 
+void OutputSchedulingTests::microphoneDoesNotTrapMotionBehindClipboard()
+{
+  RecordingEventQueue events;
+  BufferedStream stream(false);
+  PacketStreamFilter filter(&events, &stream, false);
+  const auto enter = message(kMsgCEnter, 0, 50, 7, 0);
+  const auto first = clipboard(ChunkType::DataChunk, "ABC");
+  const auto second = clipboard(ChunkType::DataChunk, "DEF");
+  const std::string payload(deskflow::Microphone::kFrameBytes, '\0');
+  const auto frame = message(deskflow::Microphone::kFrameMessage, &payload);
+  const auto paste = message(kMsgDKeyDown1_1, 0x76, KeyModifierControl, 0x2f);
+  write(filter, enter);
+  write(filter, first);
+  write(filter, second);
+  write(filter, frame);
+  write(filter, position(4, 50));
+  QCOMPARE(stream.packets(), (QList<QByteArray>{enter, first, frame, position(4, 50)}));
+  write(filter, paste);
+  write(filter, frame);
+  events.expireTimers();
+  QCOMPARE(stream.packets(), (QList<QByteArray>{enter, first, frame, position(4, 50), second, paste, frame}));
+}
+
+void OutputSchedulingTests::rapidReentryDoesNotWaitForClipboardOrKeypress()
+{
+  RecordingEventQueue events;
+  BufferedStream stream(false);
+  PacketStreamFilter filter(&events, &stream, false);
+  const auto first = clipboard(ChunkType::DataChunk, "ABC");
+  const auto second = clipboard(ChunkType::DataChunk, "DEF");
+  const auto leave = message(kMsgCLeave);
+  const auto enter = message(kMsgCEnter, 0, 70, 8, 0);
+  write(filter, first);
+  write(filter, second);
+  write(filter, position(0, 42));
+  write(filter, leave);
+  write(filter, enter);
+  write(filter, position(5, 70));
+  const QList<QByteArray> expected{first, position(0, 42), leave, enter, position(5, 70)};
+  QCOMPARE(stream.packets(), expected);
+  events.expireTimers();
+  QCOMPARE(stream.packets(), expected + QList<QByteArray>{second});
+}
+
 void OutputSchedulingTests::destructionCancelsBulkTimer()
 {
   RecordingEventQueue events;
@@ -486,7 +531,7 @@ void OutputSchedulingTests::inputKeepsRelativeOrderWhileOvertakingBulk()
 void OutputSchedulingTests::respectsControlBarriers()
 {
   QFETCH(QByteArray, barrier);
-  QFETCH(bool, dragging);
+  QFETCH(bool, overtakesClipboard);
   RecordingEventQueue events;
   BufferedStream stream;
   PacketStreamFilter filter(&events, &stream, false);
@@ -500,8 +545,8 @@ void OutputSchedulingTests::respectsControlBarriers()
   write(filter, data);
   write(filter, position(3, 4));
   stream.drainOutput(events);
-  if (dragging)
-    QCOMPARE(stream.packets(), (QList<QByteArray>{position(1, 2), start, barrier, data, position(3, 4)}));
+  if (overtakesClipboard)
+    QCOMPARE(stream.packets(), (QList<QByteArray>{position(1, 2), barrier, position(3, 4), start, data}));
   else
     QCOMPARE(stream.packets(), (QList<QByteArray>{position(1, 2), start, barrier, position(3, 4), data}));
 }

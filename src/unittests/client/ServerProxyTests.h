@@ -24,6 +24,7 @@ private Q_SLOTS:
   void mouseMove_multipleButtons_staysReliableUntilLastRelease();
   void mouseMove_inputBarriers_preserveOrder();
   void mouseMove_leaveAndEnter_clearHeldButtons();
+  void mouseMove_reentryWhileClipboardInFlight_showsMotionBeforeClipboardWrite();
   void mouseRelativeMove_batch_accumulatesDeltas();
   void mouseMove_relativeThenAbsolute_flushesRelativeFirst();
   void mouseMove_absoluteThenRelative_flushesAbsoluteFirst();

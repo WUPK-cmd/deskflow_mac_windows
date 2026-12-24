@@ -11,6 +11,7 @@
 #include "client/Client.h"
 #include "client/ServerProxy.h"
 #include "deskflow/AppUtil.h"
+#include "deskflow/ClipboardChunk.h"
 #include "deskflow/Computer.h"
 #include "deskflow/PlatformComputer.h"
 #include "deskflow/ProtocolTypes.h"
@@ -441,6 +442,10 @@ public:
   {
     calls.push_back(QString("move:%1,%2").arg(x).arg(y));
   }
+  void setClipboard(ClipboardID, const IClipboard *) override
+  {
+    calls.push_back("clipboard");
+  }
   void mouseRelativeMove(int32_t x, int32_t y) override
   {
     calls.push_back(QString("relative:%1,%2").arg(x).arg(y));
@@ -642,6 +647,23 @@ void ServerProxyTests::mouseMove_leaveAndEnter_clearHeldButtons()
   receiver.send(kMsgDMouseMove, 30, 40);
   receiver.pump();
   QCOMPARE(receiver.client.calls, QStringList({"down:1", "leave", "enter", "move:30,40"}));
+}
+
+void ServerProxyTests::mouseMove_reentryWhileClipboardInFlight_showsMotionBeforeClipboardWrite()
+{
+  InputReceiver receiver;
+  const std::string size("4");
+  const std::string emptyClipboard(4, '\0');
+  const std::string end;
+  receiver.send(kMsgDClipboard, 0, 0, ChunkType::DataStart, &size);
+  receiver.send(kMsgDClipboard, 0, 0, ChunkType::DataChunk, &emptyClipboard);
+  receiver.send(kMsgCLeave);
+  receiver.send(kMsgCEnter, 0, 50, 2, 0);
+  receiver.send(kMsgDMouseMove, 4, 50);
+  receiver.send(kMsgDMouseMove, 8, 51);
+  receiver.send(kMsgDClipboard, 0, 0, ChunkType::DataEnd, &end);
+  receiver.pump();
+  QCOMPARE(receiver.client.calls, QStringList({"leave", "enter", "move:8,51", "clipboard"}));
 }
 
 void ServerProxyTests::mouseRelativeMove_batch_accumulatesDeltas()

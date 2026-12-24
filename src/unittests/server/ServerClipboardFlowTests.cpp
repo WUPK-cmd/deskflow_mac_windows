@@ -6,6 +6,7 @@
 #include "common/Settings.h"
 #include "deskflow/Clipboard.h"
 #include "deskflow/Computer.h"
+#include "deskflow/OptionTypes.h"
 #include "deskflow/PlatformComputer.h"
 #include "io/IStream.h"
 #include "server/ClientProxy1_6.h"
@@ -121,7 +122,21 @@ public:
     setText(contents, "startup-copy");
   }
   bool readable = true;
+  uint64_t generation = 0;
+  bool sharedClipboard = false;
+  uint64_t clipboardSequenceNumber(ClipboardID) const override
+  {
+    return generation;
+  }
+  ClipboardID nativeClipboardId(ClipboardID id) const override
+  {
+    return sharedClipboard ? kClipboardClipboard : id;
+  }
   mutable int reads = 0;
+  const std::string *peerOutput = nullptr;
+  mutable bool enteredBeforeRead = false;
+  int32_t warpX = -1;
+  int32_t warpY = -1;
   Clipboard contents;
   void *getEventTarget() const override
   {
@@ -129,7 +144,8 @@ public:
   }
   bool getClipboard(ClipboardID, IClipboard *out) const override
   {
-    ++reads;
+    if (++reads == 1 && peerOutput)
+      enteredBeforeRead = peerOutput->starts_with("CINN");
     return readable && Clipboard::copy(out, &contents);
   }
   bool setClipboard(ClipboardID, const IClipboard *value) override
@@ -161,8 +177,10 @@ public:
   {
     return 0;
   }
-  void warpCursor(int32_t, int32_t) override
+  void warpCursor(int32_t x, int32_t y) override
   {
+    warpX = x;
+    warpY = y;
   }
   uint32_t registerHotKey(KeyID, KeyModifierMask) override
   {
@@ -179,7 +197,7 @@ public:
   }
   int32_t getJumpZoneSize() const override
   {
-    return 0;
+    return 1;
   }
   bool isAnyMouseButtonDown(uint32_t &) const override
   {
@@ -364,6 +382,11 @@ struct ServerFlow
     events.drain();
     return dispatched;
   }
+  void move(EventTypes type, int32_t x, int32_t y)
+  {
+    events.addEvent(Event(type, primary.getEventTarget(), IPlatformComputer::MotionInfo::alloc(x, y)));
+    events.drain();
+  }
 };
 
 size_t occurrences(const std::string &data, const std::string &needle)
@@ -382,6 +405,14 @@ private Q_SLOTS:
   void initTestCase();
   void startupCaptureFailureDoesNotPublishPlaceholder();
   void refreshCaptureFailureDoesNotPublishCachedData();
+  void edgeEntryPrecedesClipboardRead();
+  void repeatedCrossingsReuseOnlyUnchangedNativeClipboard();
+  void delayedBottomSwitchFollowsPointerAndCancelsOnRetreat();
+  void diagonalReturn_data();
+  void diagonalReturn();
+  void lockedCornerBlocksOnlyTheCorner();
+  void delayedCornerSwitchSurvivesSlidingAlongEdge();
+  void oversizedClipboardCannotResendOldData();
 
 private:
   Arch m_arch;
@@ -440,6 +471,148 @@ void ServerClipboardFlowTests::refreshCaptureFailureDoesNotPublishCachedData()
   QCOMPARE(occurrences(freshPeer->output, "latest-local-copy"), size_t(2));
   QCOMPARE(occurrences(freshPeer->output, "previously-cached-copy"), size_t(0));
   QVERIFY(!flow.events.fireClipboardRetry());
+}
+
+void ServerClipboardFlowTests::edgeEntryPrecedesClipboardRead()
+{
+  ServerFlow flow;
+  QVERIFY(flow.config.connect("primary", Direction::Right, 0, 1, "peer", 0, 1));
+  auto *peer = flow.addPeer("peer");
+  flow.platform->peerOutput = &peer->output;
+  flow.move(EventTypes::PrimaryComputerMotionOnPrimary, 99, 45);
+  QVERIFY(flow.platform->enteredBeforeRead);
+  QCOMPARE(occurrences(peer->output, "startup-copy"), size_t(2));
+}
+
+void ServerClipboardFlowTests::diagonalReturn_data()
+{
+  QTest::addColumn<int>("side");
+  QTest::addColumn<int>("dx");
+  QTest::addColumn<int>("dy");
+  QTest::addColumn<int>("x");
+  QTest::addColumn<int>("y");
+  QTest::newRow("left past top") << int(Direction::Left) << -55 << -60 << 95 << 0;
+  QTest::newRow("right past bottom") << int(Direction::Right) << 53 << 60 << 3 << 99;
+  QTest::newRow("top past right") << int(Direction::Top) << 60 << -54 << 99 << 96;
+  QTest::newRow("bottom past left") << int(Direction::Bottom) << -60 << 54 << 0 << 4;
+  QTest::newRow("straight") << int(Direction::Left) << -51 << 0 << 98 << 50;
+}
+
+void ServerClipboardFlowTests::diagonalReturn()
+{
+  QFETCH(int, side);
+  QFETCH(int, dx);
+  QFETCH(int, dy);
+  QFETCH(int, x);
+  QFETCH(int, y);
+  ServerFlow flow;
+  const auto direction = static_cast<Direction>(side);
+  QVERIFY(flow.config.connect("peer", direction, 0, 1, "primary", 0, 1));
+  QVERIFY(flow.config.connect("primary", Direction::Right, 0, 1, "peer", 0, 1));
+  auto *peer = flow.addPeer("peer");
+  QVERIFY(flow.switchTo("peer"));
+  flow.move(EventTypes::PrimaryComputerMotionOnSecondary, dx, dy);
+  QCOMPARE(occurrences(peer->output, "COUT"), size_t(1));
+  QCOMPARE(flow.platform->warpX, x);
+  QCOMPARE(flow.platform->warpY, y);
+}
+
+void ServerClipboardFlowTests::lockedCornerBlocksOnlyTheCorner()
+{
+  Settings::setValue(Settings::Computer::SwitchCornerTopLeft.arg("peer"), true);
+  Settings::setValue(Settings::Computer::SwitchCornerSize.arg("peer"), 5);
+  ServerFlow flow;
+  Settings::setValue(Settings::Computer::SwitchCornerTopLeft.arg("peer"));
+  Settings::setValue(Settings::Computer::SwitchCornerSize.arg("peer"));
+  QVERIFY(flow.config.connect("peer", Direction::Left, 0, 1, "primary", 0, 1));
+  auto *peer = flow.addPeer("peer");
+  QVERIFY(flow.switchTo("peer"));
+  flow.move(EventTypes::PrimaryComputerMotionOnSecondary, -60, -55);
+  QCOMPARE(occurrences(peer->output, "COUT"), size_t(0));
+  flow.move(EventTypes::PrimaryComputerMotionOnSecondary, -2, 6);
+  QCOMPARE(occurrences(peer->output, "COUT"), size_t(1));
+  QCOMPARE(flow.platform->warpY, 6);
+}
+
+void ServerClipboardFlowTests::delayedCornerSwitchSurvivesSlidingAlongEdge()
+{
+  ServerFlow flow;
+  QVERIFY(flow.config.connect("primary", Direction::Right, 0, 1, "peer", 0, 1));
+  QVERIFY(flow.config.addOption("", kOptionComputerSwitchDelay, 200));
+  QVERIFY(flow.server->setConfig(flow.config));
+  auto *peer = flow.addPeer("peer");
+  flow.move(EventTypes::PrimaryComputerMotionOnPrimary, 99, 0);
+  const auto timer = std::find_if(flow.events.timers.begin(), flow.events.timers.end(), [&](const auto &entry) {
+    return entry.second->target == flow.server.get();
+  });
+  QVERIFY(timer != flow.events.timers.end());
+  flow.move(EventTypes::PrimaryComputerMotionOnPrimary, 99, 36);
+  QVERIFY(peer->output.empty());
+  QVERIFY(flow.events.dispatchEvent(Event(EventTypes::Timer, flow.server.get())));
+  flow.events.drain();
+  QVERIFY(peer->output.starts_with("CINN"));
+  QCOMPARE(peer->output.at(7), char(36));
+}
+
+void ServerClipboardFlowTests::oversizedClipboardCannotResendOldData()
+{
+  ServerFlow flow;
+  QVERIFY(flow.config.addOption("", kOptionClipboardSharingSize, 1));
+  QVERIFY(flow.server->setConfig(flow.config));
+  flow.addPeer("peer");
+  QVERIFY(flow.switchTo("peer"));
+  QVERIFY(flow.switchTo("primary"));
+  auto *fresh = flow.addPeer("fresh-peer");
+  setText(flow.platform->contents, std::string(1024, 'x'));
+  QVERIFY(flow.switchTo("fresh-peer"));
+  QVERIFY(fresh->output.starts_with("CINN"));
+  QCOMPARE(occurrences(fresh->output, "DCLP"), size_t(0));
+}
+
+void ServerClipboardFlowTests::repeatedCrossingsReuseOnlyUnchangedNativeClipboard()
+{
+  ServerFlow flow;
+  flow.platform->sharedClipboard = true;
+  flow.platform->generation = 42;
+  QVERIFY(flow.config.connect("primary", Direction::Right, 0, 1, "peer", 0, 1));
+  QVERIFY(flow.config.connect("peer", Direction::Left, 0, 1, "primary", 0, 1));
+  auto *peer = flow.addPeer("peer");
+  for (int i = 0; i < 20; ++i) {
+    flow.move(EventTypes::PrimaryComputerMotionOnPrimary, 99, 50);
+    flow.move(EventTypes::PrimaryComputerMotionOnSecondary, 4, 0);
+    flow.move(EventTypes::PrimaryComputerMotionOnSecondary, -5, 0);
+  }
+  QCOMPARE(occurrences(peer->output, "CINN"), size_t(20));
+  QCOMPARE(occurrences(peer->output, "DMMV"), size_t(20));
+  QCOMPARE(occurrences(peer->output, "COUT"), size_t(20));
+  QCOMPARE(occurrences(peer->output, "startup-copy"), size_t(2));
+  QCOMPARE(flow.platform->reads, 1);
+
+  setText(flow.platform->contents, "new-copy");
+  ++flow.platform->generation;
+  flow.move(EventTypes::PrimaryComputerMotionOnPrimary, 99, 50);
+  QCOMPARE(flow.platform->reads, 2);
+  QCOMPARE(occurrences(peer->output, "new-copy"), size_t(2));
+}
+
+void ServerClipboardFlowTests::delayedBottomSwitchFollowsPointerAndCancelsOnRetreat()
+{
+  ServerFlow flow;
+  QVERIFY(flow.config.connect("peer", Direction::Bottom, 0, 1, "primary", 0, 1));
+  QVERIFY(flow.config.addOption("", kOptionComputerSwitchDelay, 200));
+  QVERIFY(flow.server->setConfig(flow.config));
+  auto *peer = flow.addPeer("peer");
+  QVERIFY(flow.switchTo("peer"));
+  flow.move(EventTypes::PrimaryComputerMotionOnSecondary, 0, 50);
+  flow.move(EventTypes::PrimaryComputerMotionOnSecondary, 0, -1);
+  QVERIFY(flow.events.dispatchEvent(Event(EventTypes::Timer, flow.server.get())));
+  QCOMPARE(occurrences(peer->output, "COUT"), size_t(0));
+  flow.move(EventTypes::PrimaryComputerMotionOnSecondary, 0, 2);
+  flow.move(EventTypes::PrimaryComputerMotionOnSecondary, 12, 0);
+  QVERIFY(flow.events.dispatchEvent(Event(EventTypes::Timer, flow.server.get())));
+  QCOMPARE(occurrences(peer->output, "COUT"), size_t(1));
+  QCOMPARE(flow.platform->warpX, 62);
+  QCOMPARE(flow.platform->warpY, 0);
 }
 
 QTEST_GUILESS_MAIN(ServerClipboardFlowTests)

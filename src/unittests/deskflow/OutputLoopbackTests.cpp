@@ -5,6 +5,7 @@
 #include "MockEventQueue.h"
 #include "common/Settings.h"
 #include "deskflow/KeyTypes.h"
+#include "deskflow/Microphone.h"
 #include "deskflow/PacketStreamFilter.h"
 #include "deskflow/ProtocolTypes.h"
 #include "deskflow/ProtocolUtil.h"
@@ -425,6 +426,9 @@ void OutputLoopbackTests::pausedReceiverPreservesPriorityAndBulkPacing()
     QTest::qWait(1);
   }
   QVERIFY2(stream.hasPendingOutput(), "bulk was entirely fed into TCP/TLS during the paused receiver interval");
+  const std::string frame(deskflow::Microphone::kFrameBytes, '\0');
+  if (tls)
+    ProtocolUtil::writef(&stream, deskflow::Microphone::kFrameMessage, &frame);
   ProtocolUtil::writef(&stream, kMsgDKeyDown1_1, 0x61, 0, 0x1e);
   ProtocolUtil::writef(&stream, kMsgDMouseDown, 1);
   ProtocolUtil::writef(&stream, kMsgDMouseMove, 1, 2);
@@ -457,6 +461,8 @@ void OutputLoopbackTests::pausedReceiverPreservesPriorityAndBulkPacing()
   QList<QByteArray> controls;
   int end = -1;
   int typing = -1;
+  int microphone = -1;
+  int lastMotion = -1;
   int heartbeat = -1;
   int paste = -1;
   for (qsizetype i = 0; i < packets.size(); ++i) {
@@ -466,6 +472,9 @@ void OutputLoopbackTests::pausedReceiverPreservesPriorityAndBulkPacing()
         assembled += packet.mid(14);
       if (quint8(packet[9]) == ChunkType::DataEnd)
         end = int(i);
+    } else if (packet.startsWith("DMIC")) {
+      microphone = int(i);
+      QCOMPARE(packet.mid(8), QByteArray::fromStdString(frame));
     } else if (packet.startsWith("CALV")) {
       heartbeat = int(i);
     } else if (packet.startsWith("DKDN") && qFromBigEndian<quint16>(packet.constData() + 6) == KeyModifierControl) {
@@ -473,10 +482,15 @@ void OutputLoopbackTests::pausedReceiverPreservesPriorityAndBulkPacing()
     } else if (packet != "COUT") {
       if (packet.startsWith("DKDN"))
         typing = int(i);
+      if (packet.startsWith("DMMV"))
+        lastMotion = int(i);
       controls.append(packet.first(4));
     }
   }
   QCOMPARE(assembled, QByteArray::fromStdString(payload));
+  QVERIFY(lastMotion >= 0 && lastMotion < end);
+  if (tls)
+    QVERIFY(microphone >= 0 && microphone < typing);
   QVERIFY(typing >= 0 && typing < end);
   QVERIFY(heartbeat >= 0 && heartbeat < end);
   QVERIFY(paste > end);

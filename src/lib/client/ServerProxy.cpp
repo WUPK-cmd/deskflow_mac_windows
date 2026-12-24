@@ -293,6 +293,7 @@ ServerProxy::ConnectionResult ServerProxy::parseMessage(const uint8_t *code)
   }
 
   else if (memcmp(code, kMsgCClipboard, 4) == 0) {
+    flushCompressedMouse();
     grabClipboard();
   }
 
@@ -309,6 +310,9 @@ ServerProxy::ConnectionResult ServerProxy::parseMessage(const uint8_t *code)
   }
 
   else if (memcmp(code, kMsgDClipboard, 4) == 0) {
+    // Apply queued motion before decoding or writing a potentially large
+    // image, even when no key or button event follows the screen switch.
+    flushCompressedMouse();
     setClipboard();
   }
 
