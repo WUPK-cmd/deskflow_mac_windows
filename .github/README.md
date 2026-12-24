@@ -1,192 +1,46 @@
-> 本仓库包含 Windows / macOS 键鼠共享的自制版修复。
-> [中文使用手册：网线直连、剪贴板、麦克风共享](../docs/WindowsMac-Usage.zh-CN.md) · [构建与双端验收说明](../docs/SelfBuilt.md)
-> 本仓库的 [Actions 构建](https://github.com/WUPK-cmd/deskflow_mac_windows/actions/workflows/self-built-ci.yml)包含麦克风功能，并生成 Windows MSI／便携 ZIP 和 Mac DMG／应用 ZIP。经过核验的下载包保存在 [Releases](https://github.com/WUPK-cmd/deskflow_mac_windows/releases)。
-> Windows 下载包未签名；启用严格应用控制的设备可能阻止运行。此时需符合管理员的签名策略，或按手册本地编译。当前可用版本请先保留备份。
+# Deskflow 中文增强版 · Windows 与 Mac 共享键鼠
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://github.com/deskflow/deskflow-artwork/blob/main/logo/deskflow-logo-dark-200px.png?raw=true">
-  <source media="(prefers-color-scheme: light)" srcset="https://github.com/deskflow/deskflow-artwork/blob/main/logo/deskflow-logo-light-200px.png?raw=true">
-  <img alt="Deskflow" src="https://github.com/user-attachments/assets/f005b958-24df-4f4a-9bfd-4f834dae59d6">
-</picture>
+用 Windows 的一套键盘和鼠标操作两台电脑。把鼠标移过屏幕边缘，就能在 Mac 上打字。两台电脑各自显示自己的桌面，还能互相复制文字和图片。
 
-**Deskflow** is a free and open source keyboard and mouse sharing app.
-Use the keyboard, mouse, or trackpad of one computer to control nearby computers,
-and work seamlessly between them.
-It's like a software KVM (but without the video).
-TLS encryption is enabled by default. Wayland is supported. Clipboard sharing is supported.
+这是基于 [Deskflow](https://github.com/deskflow/deskflow) 的社区修改版，增加了可选的 Windows 麦克风跟随功能。
 
-> [!TIP]
->
-> **Chat with us**
->
-> - Main discussion on Matrix: [`#deskflow:matrix.org`](https://matrix.to/#/#deskflow:matrix.org) ([Matrix clients](https://matrix.org/ecosystem/clients/))
-> - Discussion also happens on IRC: `#deskflow` or `#deskflow-dev` on [Libera Chat](https://libera.chat/)
-> - Start a [new discussion](https://github.com/deskflow/deskflow/discussions) on our GitHub project.
+## 下载安装
 
-## Download
+**两台电脑各下载一份。** 第一次安装选中间一列。无需登录 GitHub，也不用下载源码。
 
-[![Downloads: Stable Release](https://img.shields.io/github/downloads/deskflow/deskflow/latest/total?style=for-the-badge&logo=github&label=Download%20Stable)](https://github.com/deskflow/deskflow/releases/latest)&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;[![Downloads: Continuous Build](https://img.shields.io/github/downloads/deskflow/deskflow/continuous/total?style=for-the-badge&logo=github&label=Download%20Continuous)](https://github.com/deskflow/deskflow/releases/continuous)&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;[![Download From Flathub](https://img.shields.io/flathub/downloads/org.deskflow.deskflow?style=for-the-badge&logo=flathub&label=Download%20from%20flathub)](https://flathub.org/apps/org.deskflow.deskflow)
+| 你的电脑 | 推荐下载 | 其他选择 |
+| --- | --- | --- |
+| Windows 64 位（x64） | [**下载安装版 · MSI**](https://github.com/WUPK-cmd/deskflow_mac_windows/releases/download/v1.27.0-microphone.20261224/deskflow-bd9e826383d21b1a94bf5c03ea75ef43dc9f4332-win-x64.msi) | [便携版 · ZIP](https://github.com/WUPK-cmd/deskflow_mac_windows/releases/download/v1.27.0-microphone.20261224/deskflow-bd9e826383d21b1a94bf5c03ea75ef43dc9f4332-win-x64-portable.zip) |
+| Mac（Apple 芯片，macOS 14 及以上） | [**下载磁盘映像 · DMG**](https://github.com/WUPK-cmd/deskflow_mac_windows/releases/download/v1.27.0-microphone.20261224/deskflow-bd9e826383d21b1a94bf5c03ea75ef43dc9f4332-macos-arm64.dmg) | [应用包 · ZIP](https://github.com/WUPK-cmd/deskflow_mac_windows/releases/download/v1.27.0-microphone.20261224/deskflow-bd9e826383d21b1a94bf5c03ea75ef43dc9f4332-macos-arm64.zip) |
 
-> [!NOTE]
-> On Windows, you will need to install the
-> [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170#latest-microsoft-visual-c-redistributable-version).  
-> Download latest: [`vc_redist.x64.exe`](https://aka.ms/vc14/vc_redist.x64.exe) [`vc_redist.arm64.exe`](https://aka.ms/vc14/vc_redist.arm64.exe)
+[版本说明 · `bd9e8263`](https://github.com/WUPK-cmd/deskflow_mac_windows/releases/tag/v1.27.0-microphone.20261224) · [文件校验值 SHA-256](https://github.com/WUPK-cmd/deskflow_mac_windows/releases/download/v1.27.0-microphone.20261224/SHA256SUMS.txt) · [所有版本](https://github.com/WUPK-cmd/deskflow_mac_windows/releases)
 
-> [!TIP]
-> For macOS users, the easiest way to install and stay up to date is to use [Homebrew](https://brew.sh) with our [homebrew-tap](https://github.com/deskflow/homebrew-tap).
-> macOS reports unsigned apps as damaged. This occurs because we do not use an Apple certificate for notarization. Clear the quarantine attribute to run the app: `xattr -c Deskflow.app`
+- **Windows** 先安装 [Microsoft Visual C++ x64 运行库](https://aka.ms/vc14/vc_redist.x64.exe)，再双击 MSI。已用便携版的用户建议继续用 ZIP，解压后运行 `deskflow.exe`。
+- **Mac** 在苹果菜单 → 关于本机查看芯片。M 系列可用，Intel Mac 不适用。打开 DMG，把 Deskflow 拖进“应用程序”，再从那里启动。
+- **升级前** 先备份配置和证书，退出旧版。Mac 建议留一套能直接输入密码的键鼠，以便重新授权。
 
-To use Deskflow, download one of our [packages](https://github.com/deskflow/deskflow/releases), install `deskflow` (from your package repository), or [build it](https://github.com/deskflow/deskflow/wiki/Building) from source.
+> [!IMPORTANT]
+> Windows 安装包未签名，Mac 应用使用临时签名，未经 Apple 公证。如果系统拦截安装，请联系设备管理员，保留系统安全保护。
 
-## Stats
+## 第一次连接
 
-[![GitHub commit activity](https://img.shields.io/github/commit-activity/m/deskflow/deskflow?logo=github)](https://github.com/deskflow/deskflow/commits/master/)
-[![GitHub top language](https://img.shields.io/github/languages/top/deskflow/deskflow?logo=github)](https://github.com/deskflow/deskflow/commits/master/)
-[![GitHub License](https://img.shields.io/github/license/deskflow/deskflow?logo=github)](LICENSE)
-[![REUSE status](https://api.reuse.software/badge/github.com/deskflow/deskflow)](https://api.reuse.software/info/github.com/deskflow/deskflow)
+1. **接入同一个局域网。** 两台电脑都能接网线时，优先走有线网络。打开两端的 Deskflow。
+2. **在 Mac 上选「接收键鼠」。** 记下窗口里的“电脑名称”。按系统提示允许 Deskflow 访问本地网络、辅助功能（部分系统称“设备控制和数据访问”）和输入监控。
+3. **在 Windows 上选「发送键鼠」。** 点「排列电脑位置」，添加 Mac，名称和上一步完全一致。Mac 如果在你右手边，就把它放在 Windows 屏幕右边。点「启动共享」。在 Windows 命令提示符运行 `ipconfig`，记下正在使用的网卡的 IPv4 地址。
+4. **回到 Mac 填写服务器地址。** 输入 Windows 的 IP，使用默认端口 `24800`，再点「连接」。保持 TLS 开启，首次连接时核对对方的证书指纹，确认一致后再信任。
 
-[![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=deskflow_deskflow&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=deskflow_deskflow)
-[![Coverage](https://sonarcloud.io/api/project_badges/measure?project=deskflow_deskflow&metric=coverage)](https://sonarcloud.io/summary/new_code?id=deskflow_deskflow)
-[![Code Smells](https://sonarcloud.io/api/project_badges/measure?project=deskflow_deskflow&metric=code_smells)](https://sonarcloud.io/summary/new_code?id=deskflow_deskflow)
-[![Vulnerabilities](https://sonarcloud.io/api/project_badges/measure?project=deskflow_deskflow&metric=vulnerabilities)](https://sonarcloud.io/summary/new_code?id=deskflow_deskflow)
+**试一下跨屏和复制。** 如果 Mac 在右边，把鼠标滑出 Windows 屏幕右边缘，在 Mac 的文本编辑器里打几个字。再从 Mac 复制一行文字，移回 Windows 粘贴。
 
-[![CI](https://github.com/deskflow/deskflow/actions/workflows/continuous-integration.yml/badge.svg)](https://github.com/deskflow/deskflow/actions/workflows/continuous-integration.yml)
-[![CodeQL Analysis](https://github.com/deskflow/deskflow/actions/workflows/codeql-analysis.yml/badge.svg)](https://github.com/deskflow/deskflow/actions/workflows/codeql-analysis.yml)
-[![SonarCloud Analysis](https://github.com/deskflow/deskflow/actions/workflows/sonarcloud-analysis.yml/badge.svg)](https://github.com/deskflow/deskflow/actions/workflows/sonarcloud-analysis.yml)
+## 可选功能与排查
 
-## Contribute
+| 遇到的情况 | 先做什么 |
+| --- | --- |
+| 一直在连接 | 确认 Windows 已启动共享，Mac 填的是 Windows 的局域网地址。检查本地网络权限和防火墙是否允许 Deskflow 使用 TCP 24800。 |
+| 连上了，鼠标过不去 | 核对两端的 Mac 名称和屏幕位置，再检查 Mac 的辅助功能与输入监控授权。 |
+| 想把 Windows 麦克风也带到 Mac | 先完成键鼠连接，再按手册配置 VB-CABLE 和 BlackHole 2ch。驱动需另装。只用键鼠和剪贴板可以跳过。 |
 
-[![Good first issues](https://img.shields.io/github/issues/deskflow/deskflow/good%20first%20issue?label=good%20first%20issues&color=%2344cc11)](https://github.com/deskflow/deskflow/labels/good%20first%20issue)
+[**中文使用手册**](../docs/WindowsMac-Usage.zh-CN.md) · [编译与测试](../docs/SelfBuilt.md) · [上游项目说明（英文）](README.upstream.md)
 
-There are many ways to contribute to the Deskflow project.
+## 开源许可
 
-We're a friendly, active, and welcoming community focused on building a great app.
-
-Read our [Contributing](https://github.com/deskflow/deskflow/wiki/Contributing) page to get started.
-
-For instructions on building Deskflow, use the wiki page: [Building](https://github.com/deskflow/deskflow/wiki/Building)
-
-## Operating Systems
-
-We support all major operating systems, including Windows, macOS, Linux, and Unix-like BSD-derived.
-
-Windows 10 v1809 or higher is required.
-
-macOS 13 or higher is required to use our CI builds for Apple Silicon machines. macOS 12 or higher is required for Intel macs or local builds.
-
-Linux requires libei 1.3+ and libportal 0.8+ for the server/client. Additionally, Qt 6.7+ is required for the GUI.
-Linux users with systems not meeting these requirements should use flatpak in place of a native package.
-
-We officially support FreeBSD, and would also like to support: OpenBSD, NetBSD, DragonFly, Solaris.
-
-## Repology
-
-Repology monitors a huge number of package repositories and other sources comparing package
-versions across them and gathering other information.
-
-[![Repology](https://repology.org/badge/vertical-allrepos/deskflow.svg?columns=2&exclude_unsupported)](https://repology.org/project/deskflow/versions)
-
-## Installing on macOS
-
-When you install Deskflow on macOS, you need to allow accessibility access (Privacy & Security) to both the `Deskflow` app and the `deskflow` process.
-
-If using Sequoia, you may also need to allow `Deskflow` under Local Network‍ settings (Privacy & Security).
-When prompted by the OS, go to the settings and enable the access.
-
-If you are upgrading and you already have `Deskflow` or `deskflow`
-on the allowed list you will need to manually remove them before accessibility access can be granted to the new version.
-
-macOS users who download directly from releases may need to run `xattr -c /Applications/Deskflow.app` after copying the app to the `Applications` dir.
-
-It is recommended to install Deskflow using [Homebrew](https://brew.sh) from our [homebrew-tap](https://github.com/deskflow/homebrew-tap)
-
-To add our tap, run:
-
-```
-brew tap deskflow/tap
-```
-
-Then install either:
-
-- Stable: `brew install deskflow`
-- Continuous: `brew install deskflow-dev`
-
-## Similar Projects
-
-In the open source developer community, similar projects collaborate for the improvement of all
-mouse and keyboard sharing tools. We aim for idea sharing and interoperability.
-
-- [**Lan Mouse**](https://github.com/feschber/lan-mouse) -
-  Rust implementation with the goal of having native front-ends and interoperability with
-  Deskflow/Synergy.
-- [**Synergy**](https://symless.com/synergy) -
-  Downstream commercial fork. Synergy sponsors Deskflow with financial support and contributes code ([learn more](https://github.com/deskflow/deskflow/wiki/Relationship-with-Synergy)).
-- [**Input Leap**](https://github.com/input-leap/input-leap) -
-  Inactive Deskflow/Synergy-derivative with the goal continuing Barrier development (now a dead fork).
-
-## FAQ
-
-### Is Deskflow compatible with Synergy, Input Leap, or Barrier?
-
-Yes, Deskflow has network compatibility with all forks:
-
-- Requires Deskflow >= v1.17.0.96
-- Deskflow will _just work_ with Input Leap and Barrier (server or client).
-- Connecting a Deskflow client to a Synergy 1 server will also _just work_.
-- To connect a Synergy 1 client, you need to select the Synergy protocol in the Deskflow server settings.
-
-_Note:_ Only Synergy 1 is compatible with Deskflow (Synergy 3 is not yet compatible).
-
-### Is Deskflow compatible with Lan Mouse?
-
-We would love to see compatibility with Lan Mouse. This may be quite an effort as currently the way they handle the generated input is very different.
-
-### If I want to solve issues in Deskflow do I need to contribute to a fork?
-
-We welcome PRs (pull requests) from the community. If you'd like to make a change, please feel
-free to [start a discussion](https://github.com/deskflow/deskflow/discussions) or
-[open a PR](https://github.com/deskflow/deskflow/wiki/Contributing).
-
-### Is clipboard sharing supported?
-
-Absolutely. The clipboard-sharing feature is a cornerstone feature of the product and we are
-committed to maintaining and improving that feature.
-
-### Is Wayland for Linux supported?
-
-Yes! Wayland (the Linux display server protocol aimed to become the successor of the X Window
-System) is an important platform for us.
-The [`libei`](https://gitlab.freedesktop.org/libinput/libei) and
-[`libportal`](https://github.com/flatpak/libportal) libraries enable
-Wayland support for Deskflow. We would like to give special thanks to Peter Hutterer,
-who is the author of `libei`, a major contributor to `libportal`, and the author of the Wayland
-implementation in Deskflow. Others such as Olivier Fourdan and Povilas Kanapickas helped with the
-Wayland implementation.
-
-Some features _may_ be unavailable or broken on Wayland. Please see the [known Wayland issues](https://github.com/deskflow/deskflow/discussions/7499).
-
-### Where did it all start?
-
-Deskflow was first created as Synergy in 2001 by Chris Schoeneman.
-Read about the [history of the project](https://github.com/deskflow/deskflow/wiki/History) on our
-wiki.
-
-## Meow'Dib (our mascot)
-
-![Meow'Dib](https://github.com/user-attachments/assets/726f695c-3dfb-4abd-875d-ed658f6c610f)
-
-## Deskflow Contributors
-
-[![Sponsored by Synergy](https://raw.githubusercontent.com/deskflow/deskflow-artwork/b2c72a3e60a42dee793bd47efc275b5ee0bdaa5f/misc/synergy-sponsor.svg)](https://symless.com/synergy)
-
-[Synergy](https://symless.com/synergy) sponsors the Deskflow project by contributing code and providing financial support ([learn more](https://github.com/deskflow/deskflow/wiki/Relationship-with-Synergy)).
-
-Deskflow is made by possible by these contributors.
-
- <a href = "https://github.com/deskflow/deskflow/graphs/contributors">
-   <img src = "https://contrib.rocks/image?repo=deskflow/deskflow"/>
- </a>
-
-## License
-
-This project is licensed under [GPL-2.0](LICENSE) with an [OpenSSL exception](../LICENSES/LicenseRef-OpenSSL-Exception.txt).
+沿用 [GPL-2.0](../LICENSE) 及 [OpenSSL 例外条款](../LICENSES/LicenseRef-OpenSSL-Exception.txt)。感谢 [Deskflow 上游贡献者](https://github.com/deskflow/deskflow/graphs/contributors)。
