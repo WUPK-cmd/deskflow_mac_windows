@@ -27,6 +27,7 @@ private Q_SLOTS:
   void reportsCompletionOnlyWhenAllScheduledOutputIsDrained();
   void reportsWriteErrorAfterOutputShutdown();
   void coalescesLargeBurstToOneFinalPosition();
+  void coalescesMotionDuringLargeClipboardBacklog();
   void keepsLatestUnsentAbsolutePosition();
   void sendsOnePacketPerOutputCompletion();
   void prioritizesPositionBeforeTrailingClipboardPackets();

@@ -426,6 +426,7 @@ void OutputLoopbackTests::pausedReceiverPreservesPriorityAndBulkPacing()
     QTest::qWait(1);
   }
   QVERIFY2(stream.hasPendingOutput(), "bulk was entirely fed into TCP/TLS during the paused receiver interval");
+  ProtocolUtil::writef(&stream, kMsgCInfoAck);
   const std::string frame(deskflow::Microphone::kFrameBytes, '\0');
   if (tls)
     ProtocolUtil::writef(&stream, deskflow::Microphone::kFrameMessage, &frame);
@@ -494,7 +495,7 @@ void OutputLoopbackTests::pausedReceiverPreservesPriorityAndBulkPacing()
   QVERIFY(typing >= 0 && typing < end);
   QVERIFY(heartbeat >= 0 && heartbeat < end);
   QVERIFY(paste > end);
-  QCOMPARE(controls, (QList<QByteArray>{"DKDN", "DMDN", "DMMV", "DMMV", "DMUP", "DMWM", "DMRM"}));
+  QCOMPARE(controls, (QList<QByteArray>{"CIAK", "DKDN", "DMDN", "DMMV", "DMMV", "DMUP", "DMWM", "DMRM"}));
   stream.close();
   events.drain();
 }

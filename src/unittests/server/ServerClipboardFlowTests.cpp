@@ -137,6 +137,7 @@ public:
   mutable bool enteredBeforeRead = false;
   int32_t warpX = -1;
   int32_t warpY = -1;
+  int32_t width = 100;
   Clipboard contents;
   void *getEventTarget() const override
   {
@@ -160,7 +161,8 @@ public:
   void getShape(int32_t &x, int32_t &y, int32_t &w, int32_t &h) const override
   {
     x = y = 0;
-    w = h = 100;
+    w = width;
+    h = 100;
   }
   void getCursorPos(int32_t &x, int32_t &y) const override
   {
@@ -406,6 +408,9 @@ private Q_SLOTS:
   void startupCaptureFailureDoesNotPublishPlaceholder();
   void refreshCaptureFailureDoesNotPublishCachedData();
   void edgeEntryPrecedesClipboardRead();
+  void offlineLoopDoesNotBlockNextCrossing();
+  void skipsOfflineNeighbor();
+  void unavailableDisplayDoesNotHideCurrentCursor();
   void repeatedCrossingsReuseOnlyUnchangedNativeClipboard();
   void delayedBottomSwitchFollowsPointerAndCancelsOnRetreat();
   void diagonalReturn_data();
@@ -484,6 +489,43 @@ void ServerClipboardFlowTests::edgeEntryPrecedesClipboardRead()
   QCOMPARE(occurrences(peer->output, "startup-copy"), size_t(2));
 }
 
+void ServerClipboardFlowTests::offlineLoopDoesNotBlockNextCrossing()
+{
+  ServerFlow flow;
+  QVERIFY(flow.config.connect("primary", Direction::Right, 0, 1, "peer", 0, 1));
+  QVERIFY(flow.config.connect("peer", Direction::Right, 0, 1, "fresh-peer", 0, 1));
+  QVERIFY(flow.config.connect("fresh-peer", Direction::Right, 0, 1, "peer", 0, 1));
+  flow.move(EventTypes::PrimaryComputerMotionOnPrimary, 99, 45);
+  auto *peer = flow.addPeer("peer");
+  flow.move(EventTypes::PrimaryComputerMotionOnPrimary, 99, 46);
+  QCOMPARE(occurrences(peer->output, "CINN"), size_t(1));
+}
+
+void ServerClipboardFlowTests::skipsOfflineNeighbor()
+{
+  ServerFlow flow;
+  QVERIFY(flow.config.connect("primary", Direction::Right, 0, 1, "peer", 0, 1));
+  QVERIFY(flow.config.connect("peer", Direction::Right, 0, 1, "fresh-peer", 0, 1));
+  auto *peer = flow.addPeer("fresh-peer");
+  flow.move(EventTypes::PrimaryComputerMotionOnPrimary, 99, 45);
+  QCOMPARE(occurrences(peer->output, "CINN"), size_t(1));
+}
+
+void ServerClipboardFlowTests::unavailableDisplayDoesNotHideCurrentCursor()
+{
+  ServerFlow flow;
+  QVERIFY(flow.config.connect("peer", Direction::Left, 0, 1, "primary", 0, 1));
+  auto *peer = flow.addPeer("peer");
+  QVERIFY(flow.switchTo("peer"));
+  flow.platform->width = 0;
+  flow.move(EventTypes::PrimaryComputerMotionOnSecondary, -55, 0);
+  QCOMPARE(occurrences(peer->output, "COUT"), size_t(0));
+  flow.platform->width = 100;
+  flow.move(EventTypes::PrimaryComputerMotionOnSecondary, -5, 0);
+  QCOMPARE(occurrences(peer->output, "COUT"), size_t(1));
+  QCOMPARE(flow.platform->warpX, 95);
+}
+
 void ServerClipboardFlowTests::diagonalReturn_data()
 {
   QTest::addColumn<int>("side");
@@ -496,6 +538,10 @@ void ServerClipboardFlowTests::diagonalReturn_data()
   QTest::newRow("top past right") << int(Direction::Top) << 60 << -54 << 99 << 96;
   QTest::newRow("bottom past left") << int(Direction::Bottom) << -60 << 54 << 0 << 4;
   QTest::newRow("straight") << int(Direction::Left) << -51 << 0 << 98 << 50;
+  QTest::newRow("past last left edge") << int(Direction::Left) << -180 << 0 << 0 << 50;
+  QTest::newRow("past last right edge") << int(Direction::Right) << 180 << 0 << 99 << 50;
+  QTest::newRow("past last top edge") << int(Direction::Top) << 0 << -180 << 50 << 0;
+  QTest::newRow("past last bottom edge") << int(Direction::Bottom) << 0 << 180 << 50 << 99;
 }
 
 void ServerClipboardFlowTests::diagonalReturn()
@@ -508,7 +554,8 @@ void ServerClipboardFlowTests::diagonalReturn()
   ServerFlow flow;
   const auto direction = static_cast<Direction>(side);
   QVERIFY(flow.config.connect("peer", direction, 0, 1, "primary", 0, 1));
-  QVERIFY(flow.config.connect("primary", Direction::Right, 0, 1, "peer", 0, 1));
+  const auto back = direction == Direction::Right ? Direction::Left : Direction::Right;
+  QVERIFY(flow.config.connect("primary", back, 0, 1, "peer", 0, 1));
   auto *peer = flow.addPeer("peer");
   QVERIFY(flow.switchTo("peer"));
   flow.move(EventTypes::PrimaryComputerMotionOnSecondary, dx, dy);

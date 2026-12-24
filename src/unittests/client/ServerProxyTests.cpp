@@ -277,11 +277,15 @@ public:
   {
     return false;
   }
-  void getShape(int32_t &, int32_t &, int32_t &, int32_t &) const override
+  void getShape(int32_t &x, int32_t &y, int32_t &w, int32_t &h) const override
   {
+    x = y = 0;
+    w = 1920;
+    h = 1080;
   }
-  void getCursorPos(int32_t &, int32_t &) const override
+  void getCursorPos(int32_t &x, int32_t &y) const override
   {
+    x = y = 50;
   }
   void reconfigure(uint32_t) override
   {
@@ -587,6 +591,18 @@ void ServerProxyTests::mouseMove_idleBatch_coalescesToLatest()
   receiver.send(kMsgDMouseMove, 50, 60);
   receiver.pump();
   QCOMPARE(receiver.client.calls, QStringList({"move:50,60"}));
+}
+
+void ServerProxyTests::mouseMove_afterDisplayChange_resumesOnAckWithoutKeypress()
+{
+  InputReceiver receiver;
+  receiver.proxy.onInfoChanged();
+  QVERIFY(receiver.stream.takeWritten().starts_with("DINF"));
+  receiver.send(kMsgDMouseMove, 10, 20);
+  receiver.send(kMsgCInfoAck);
+  receiver.send(kMsgDMouseMove, 30, 40);
+  receiver.pump();
+  QCOMPARE(receiver.client.calls, QStringList({"move:30,40"}));
 }
 
 void ServerProxyTests::mouseMove_dragBatch_preservesEveryPosition()

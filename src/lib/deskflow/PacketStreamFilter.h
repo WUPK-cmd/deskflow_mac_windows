@@ -11,7 +11,7 @@
 #include "io/StreamFilter.h"
 
 #include <bitset>
-#include <deque>
+#include <list>
 #include <mutex>
 #include <vector>
 
@@ -61,6 +61,7 @@ private:
     bool position;
     bool clipboard;
   };
+  OutputPacket takeNextOutput();
 
 private:
   mutable std::mutex m_mutex;
@@ -68,7 +69,9 @@ private:
   StreamBuffer m_buffer;
   bool m_inputShutdown = false;
   bool m_inputFailed = false;
-  std::deque<OutputPacket> m_output;
+  std::list<OutputPacket> m_output;
+  // Input may pass only the uninterrupted run of clipboard chunks at the tail.
+  std::list<OutputPacket>::iterator m_firstTrailingClipboard = m_output.end();
   std::bitset<256> m_mouseButtons;
   bool m_outputShutdown = false;
   EventQueueTimer *m_bulkTimer = nullptr;

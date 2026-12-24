@@ -432,34 +432,15 @@ void Server::switchComputer(BaseClientProxy *dst, int32_t x, int32_t y, bool for
   int32_t dh;
   dst->getShape(dx, dy, dw, dh);
 
-  // any of these conditions seem to trigger when the portal permission dialog
-  // is visible on wayland. this was previously an assert, but that's pretty
-  // annoying since it makes the mouse unusable on the server and you'll have to
-  // ssh into your machine to kill it. better to just log a warning.
-  if (x < dx) {
-    LOG_WARN(
-        "on switch, x (%d) is less than the left boundary dx (%d)", //
-        x, dx
-    );
+  // A fast move can overshoot the last display, or the target may have
+  // resized since the switch timer started. Check before hiding the source.
+  if (dw <= 0 || dh <= 0) {
+    stopSwitch();
+    LOG_WARN("cannot enter computer without a usable display");
+    return;
   }
-  if (y < dy) {
-    LOG_WARN(
-        "on switch, y (%d) is less than the top boundary dy (%d)", //
-        y, dy
-    );
-  }
-  if (x >= dx + dw) {
-    LOG_WARN(
-        "on switch, x (%d) exceeds the right boundary (dx + width = %d)", //
-        x, dx + dw
-    );
-  }
-  if (y >= dy + dh) {
-    LOG_WARN(
-        "on switch, y (%d) exceeds the bottom boundary (dy + height = %d)", //
-        y, dy + dh
-    );
-  }
+  x = std::clamp(x, dx, dx + dw - 1);
+  y = std::clamp(y, dy, dy + dh - 1);
 
   assert(m_active != nullptr);
 
@@ -568,13 +549,16 @@ float Server::mapToFraction(const BaseClientProxy *client, Direction dir, int32_
   return 0.0f;
 }
 
-void Server::mapToPixel(const BaseClientProxy *client, Direction dir, float f, int32_t &x, int32_t &y) const
+bool Server::mapToPixel(const BaseClientProxy *client, Direction dir, float f, int32_t &x, int32_t &y) const
 {
   int32_t sx;
   int32_t sy;
   int32_t sw;
   int32_t sh;
   client->getShape(sx, sy, sw, sh);
+  // A display with no extent cannot consume overshoot on a wraparound link.
+  if (sw <= 0 || sh <= 0)
+    return false;
   switch (dir) {
     using enum Direction;
   case Left:
@@ -589,8 +573,9 @@ void Server::mapToPixel(const BaseClientProxy *client, Direction dir, float f, i
 
   case NoDirection:
     assert(0 && "bad direction");
-    break;
+    return false;
   }
+  return true;
 }
 
 bool Server::hasAnyNeighbor(const BaseClientProxy *client, Direction dir) const
@@ -614,15 +599,12 @@ BaseClientProxy *Server::getNeighbor(const BaseClientProxy *src, Direction dir, 
   // convert position to fraction
   float t = mapToFraction(src, dir, x, y);
 
-  // search for the closest neighbor that exists in direction dir
+  // One hop per configured computer is enough to reach a connected
+  // neighbor, including wraparound. Offline links can form a cycle.
   float tTmp;
-  for (;;) {
+  for (auto hop = m_config->begin(); hop != m_config->end(); ++hop) {
     std::string dstName(m_config->getNeighbor(srcName, dir, t, &tTmp));
 
-    // if nothing in that direction then return nullptr. if the
-    // destination is the source then we can make no more
-    // progress in this direction.  since we haven't found a
-    // connected neighbor we return nullptr.
     if (dstName.empty()) {
       LOG_VERBOSE("no neighbor on %s of \"%s\"", Config::dirName(dir), srcName.c_str());
       return nullptr;
@@ -632,8 +614,7 @@ BaseClientProxy *Server::getNeighbor(const BaseClientProxy *src, Direction dir, 
     // ready then we can stop.
     if (ClientList::const_iterator index = m_clients.find(dstName); index != m_clients.end()) {
       LOG_VERBOSE("\"%s\" is on %s of \"%s\" at %f", dstName.c_str(), Config::dirName(dir), srcName.c_str(), t);
-      mapToPixel(index->second, dir, tTmp, x, y);
-      return index->second;
+      return mapToPixel(index->second, dir, tTmp, x, y) ? index->second : nullptr;
     }
 
     // skip over unconnected computer
@@ -643,6 +624,8 @@ BaseClientProxy *Server::getNeighbor(const BaseClientProxy *src, Direction dir, 
     // use position on skipped computer
     t = tTmp;
   }
+  LOG_VERBOSE("offline neighbor cycle on %s", Config::dirName(dir));
+  return nullptr;
 }
 
 BaseClientProxy *Server::mapToNeighbor(BaseClientProxy *src, Direction srcSide, int32_t &x, int32_t &y) const

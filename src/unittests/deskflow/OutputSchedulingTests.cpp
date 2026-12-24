@@ -304,6 +304,8 @@ void OutputSchedulingTests::respectsControlBarriers_data()
   QTest::addColumn<bool>("overtakesClipboard");
   QTest::newRow("enter") << message(kMsgCEnter, 1, 2, 3, 0) << true;
   QTest::newRow("leave") << message(kMsgCLeave) << true;
+  QTest::newRow("display resize") << message(kMsgDInfo, 0, 0, 1920, 1080, 0, 1, 2) << true;
+  QTest::newRow("display resize ack") << message(kMsgCInfoAck) << true;
   QTest::newRow("clipboard ownership") << message(kMsgCClipboard, 0, 7) << false;
 }
 
@@ -840,6 +842,36 @@ void OutputSchedulingTests::coalescesLargeBurstToOneFinalPosition()
   QVERIFY(stream.bytes.isEmpty());
   stream.drainOutput(events);
   QCOMPARE(stream.packets(), (QList<QByteArray>{position(9999, 9999)}));
+}
+
+void OutputSchedulingTests::coalescesMotionDuringLargeClipboardBacklog()
+{
+  RecordingEventQueue events;
+  BufferedStream stream;
+  PacketStreamFilter filter(&events, &stream, false);
+  stream.makeBusy();
+  const auto data = clipboard(ChunkType::DataChunk, "abc");
+  const auto end = clipboard(ChunkType::DataEnd, "");
+  const auto paste = message(kMsgDKeyDown1_1, 0x76, 2, 0x2f);
+  write(filter, end);
+  write(filter, paste);
+  constexpr int chunks = 2048;
+  for (int i = 0; i < chunks; ++i)
+    write(filter, data);
+  const auto move = position(40, 50);
+  for (int i = 0; i < 10000; ++i)
+    write(filter, move);
+  const auto last = position(45, 55);
+  write(filter, last);
+  for (int i = 0; i < 4; ++i)
+    stream.completeOutput(events);
+  write(filter, position(60, 70));
+  filter.flush();
+  const auto packets = stream.packets();
+  QCOMPARE(packets.size(), chunks + 4);
+  QCOMPARE(packets.first(5), (QList<QByteArray>{end, paste, last, data, position(60, 70)}));
+  for (int i = 5; i < packets.size(); ++i)
+    QCOMPARE(packets.at(i), data);
 }
 
 QTEST_MAIN(OutputSchedulingTests)

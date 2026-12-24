@@ -235,7 +235,7 @@ private:
 
   // convert fraction to pixel position, writing only x or y depending
   // on the direction.
-  void mapToPixel(const BaseClientProxy *, Direction, float f, int32_t &x, int32_t &y) const;
+  bool mapToPixel(const BaseClientProxy *, Direction, float f, int32_t &x, int32_t &y) const;
 
   // returns true if the client has a neighbor anywhere along the edge
   // indicated by the direction.

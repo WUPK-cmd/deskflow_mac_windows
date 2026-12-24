@@ -12,6 +12,7 @@
 #include "deskflow/ProtocolTypes.h"
 
 #include <cstring>
+#include <iterator>
 
 //
 // PacketStreamFilter
@@ -115,16 +116,17 @@ void PacketStreamFilter::write(const void *buffer, uint32_t count)
   } else if (isPriorityInput(data, count)) {
     // Cross only trailing unsent clipboard packets. Earlier input and modified
     // keyboard chords remain barriers, preserving their relative order.
-    auto start = m_output.size();
-    while (start > 0 && m_output[start - 1].clipboard)
-      --start;
-
-    if (packet.position && start > 0 && m_output[start - 1].position)
-      m_output[start - 1] = std::move(packet);
+    const auto start = m_firstTrailingClipboard;
+    if (packet.position && start != m_output.begin() && std::prev(start)->position)
+      *std::prev(start) = std::move(packet);
     else
-      m_output.insert(m_output.begin() + static_cast<std::ptrdiff_t>(start), std::move(packet));
+      m_output.insert(start, std::move(packet));
   } else {
     m_output.push_back(std::move(packet));
+    if (!clipboard)
+      m_firstTrailingClipboard = m_output.end();
+    else if (m_firstTrailingClipboard == m_output.end())
+      m_firstTrailingClipboard = std::prev(m_output.end());
   }
   drainOutput();
 }
@@ -137,6 +139,11 @@ bool PacketStreamFilter::isPriorityInput(const uint8_t *data, uint32_t count)
   // Hide/show must stay ordered with pointer events on both sides of a
   // switch. Neither needs to wait for the remaining chunks of an image.
   if (memcmp(data, kMsgCEnter, 4) == 0 || memcmp(data, kMsgCLeave, 4) == 0)
+    return true;
+
+  // After a display change the client ignores motion until its new shape
+  // is acknowledged. Neither leg of that exchange depends on the clipboard.
+  if ((count == 18 && memcmp(data, kMsgDInfo, 4) == 0) || (count == 4 && memcmp(data, kMsgCInfoAck, 4) == 0))
     return true;
 
   // A microphone frame queued behind a paced clipboard would also hold
@@ -194,6 +201,15 @@ void PacketStreamFilter::writePacket(const void *buffer, uint32_t count, bool pa
     startBulkTimer();
 }
 
+PacketStreamFilter::OutputPacket PacketStreamFilter::takeNextOutput()
+{
+  if (m_firstTrailingClipboard == m_output.begin())
+    ++m_firstTrailingClipboard;
+  auto packet = std::move(m_output.front());
+  m_output.pop_front();
+  return packet;
+}
+
 void PacketStreamFilter::drainOutput()
 {
   // A buffered socket resumes here on output completion. Unbuffered streams can
@@ -201,8 +217,7 @@ void PacketStreamFilter::drainOutput()
   while (!m_outputShutdown && !m_output.empty() && !getStream()->hasPendingOutput()) {
     if (m_output.front().clipboard && m_bulkTimer)
       break;
-    auto packet = std::move(m_output.front());
-    m_output.pop_front();
+    auto packet = takeNextOutput();
     writePacket(packet.data.data(), static_cast<uint32_t>(packet.data.size()));
   }
 }
@@ -241,6 +256,7 @@ void PacketStreamFilter::cancelOutput()
   m_outputShutdown = true;
   cancelBulkTimer();
   m_output.clear();
+  m_firstTrailingClipboard = m_output.end();
   m_mouseButtons.reset();
 }
 
@@ -250,8 +266,7 @@ void PacketStreamFilter::flush()
     std::scoped_lock lock{m_mutex};
     cancelBulkTimer();
     while (!m_output.empty()) {
-      auto packet = std::move(m_output.front());
-      m_output.pop_front();
+      auto packet = takeNextOutput();
       writePacket(packet.data.data(), static_cast<uint32_t>(packet.data.size()), false);
     }
   }

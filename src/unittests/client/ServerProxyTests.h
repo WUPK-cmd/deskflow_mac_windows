@@ -20,6 +20,7 @@ private Q_SLOTS:
   void handleData_incompleteMessage_queuesDisconnectRequest();
   void parseHandshakeMessage_protocolError_queuesRefusalRequest();
   void mouseMove_idleBatch_coalescesToLatest();
+  void mouseMove_afterDisplayChange_resumesOnAckWithoutKeypress();
   void mouseMove_dragBatch_preservesEveryPosition();
   void mouseMove_multipleButtons_staysReliableUntilLastRelease();
   void mouseMove_inputBarriers_preserveOrder();
