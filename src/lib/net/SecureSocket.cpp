@@ -118,8 +118,8 @@ void SecureSocket::secureAccept()
 TCPSocket::JobResult SecureSocket::doRead()
 {
   using enum JobResult;
-  static uint8_t buffer[4096];
-  static const auto bufferSize = std::size(buffer);
+  uint8_t buffer[4096];
+  constexpr auto bufferSize = std::size(buffer);
   memset(buffer, 0, bufferSize);
   int bytesRead = 0;
   int status = 0;
@@ -286,6 +286,7 @@ void SecureSocket::initSsl(bool server)
   std::scoped_lock ssl_lock{ssl_mutex_};
 
   m_ssl = std::make_unique<Ssl>();
+  m_secureRetry = 0;
 
   initContext(server);
 }
@@ -328,37 +329,18 @@ bool SecureSocket::loadCertificate(const QString &filename)
 
 void SecureSocket::initContext(bool server)
 {
-  SSL_library_init();
-
-  const SSL_METHOD *method;
-
-  // load & register all cryptos, etc.
-  OpenSSL_add_all_algorithms();
-
-  // load all error messages
-  SSL_load_error_strings();
   SslLogger::logSecureLibInfo();
 
-  if (server) {
-    method = SSLv23_server_method();
-  } else {
-    method = SSLv23_client_method();
-  }
-
-  // create new context from method
-  const auto *m = const_cast<SSL_METHOD *>(method);
-  m_ssl->m_context = SSL_CTX_new(m);
-
-  // Prevent the usage of of all version prior to TLSv1.2 as they are known to
-  // be vulnerable
-  SSL_CTX_set_options(
-      m_ssl->m_context,
-      SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3 | SSL_OP_NO_TLSv1 | SSL_OP_NO_TLSv1_1 | SSL_OP_IGNORE_UNEXPECTED_EOF
-  );
-
+  const SSL_METHOD *method = server ? TLS_server_method() : TLS_client_method();
+  m_ssl->m_context = SSL_CTX_new(method);
   if (m_ssl->m_context == nullptr) {
     SslLogger::logError();
+    return;
   }
+
+  // Enforce TLS 1.2 or newer (TLS 1.3 negotiated automatically when supported).
+  SSL_CTX_set_min_proto_version(m_ssl->m_context, TLS1_2_VERSION);
+  SSL_CTX_set_options(m_ssl->m_context, SSL_OP_IGNORE_UNEXPECTED_EOF);
 
   if (m_securityLevel == SecurityLevel::PeerAuth) {
     // We want to ask for peer certificate, but not verify it. If we don't ask for peer
@@ -387,6 +369,7 @@ void SecureSocket::freeSSL()
   std::scoped_lock ssl_lock{ssl_mutex_};
 
   isFatal(true);
+  m_secureRetry = 0;
   if (m_ssl) {
     if (m_ssl->m_ssl != nullptr) {
       SSL_set_quiet_shutdown(m_ssl->m_ssl, 1);
@@ -415,23 +398,21 @@ int SecureSocket::secureAccept(int socket)
   LOG_VERBOSE("accepting secure socket");
   int r = SSL_accept(m_ssl->m_ssl);
 
-  static int retry;
-
-  checkResult(r, retry);
+  checkResult(r, m_secureRetry);
 
   if (isFatal()) {
     // Never block here; this thread services every connected socket.
     // Historically a 1s sleep let any failed handshake DoS all clients.
     LOG_ERR("failed to accept secure socket");
     m_secureReady = false;
-    retry = 0;
+    m_secureRetry = 0;
     return -1; // Fail
   }
 
   // If not fatal and no retry, state is good
-  if (retry == 0) {
+  if (m_secureRetry == 0) {
     if (m_securityLevel == SecurityLevel::PeerAuth && !verifyCertFingerprint(Settings::tlsTrustedClientsDb())) {
-      retry = 0;
+      m_secureRetry = 0;
       disconnect();
       return -1; // Fail
     }
@@ -443,7 +424,7 @@ int SecureSocket::secureAccept(int socket)
   }
 
   // If not fatal and retry is set, not ready, and return retry
-  if (retry > 0) {
+  if (m_secureRetry > 0) {
     LOG_VERBOSE("retry accepting secure socket");
     m_secureReady = false;
     return 0;
@@ -473,24 +454,22 @@ int SecureSocket::secureConnect(int socket)
 
   int r = SSL_connect(m_ssl->m_ssl);
 
-  static int retry;
-
-  checkResult(r, retry);
+  checkResult(r, m_secureRetry);
 
   if (isFatal()) {
     LOG_ERR("failed to connect secure socket");
-    retry = 0;
+    m_secureRetry = 0;
     return -1;
   }
 
   // If we should retry, not ready and return 0
-  if (retry > 0) {
+  if (m_secureRetry > 0) {
     LOG_VERBOSE("retry connect secure socket");
     m_secureReady = false;
     return 0;
   }
 
-  retry = 0;
+  m_secureRetry = 0;
   // No error, set ready, process and return ok
   m_secureReady = true;
   if (verifyCertFingerprint(Settings::tlsTrustedServersDb())) {

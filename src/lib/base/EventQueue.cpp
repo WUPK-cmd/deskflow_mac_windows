@@ -108,8 +108,16 @@ void EventQueue::adoptBuffer(IEventQueueBuffer *buffer)
 
 bool EventQueue::processEvent(Event &event, double timeout, Stopwatch &timer)
 {
+  // Periodically check expired timers even when buffered events arrive without pause,
+  // preventing continuous pointer/keyboard bursts from starving pacing or audio timers.
+  if (!m_buffer->isEmpty() && m_consecutiveBufferEvents >= kMaxEventsBeforeTimerCheck && hasTimerExpired(event)) {
+    m_consecutiveBufferEvents = 0;
+    return true;
+  }
+
   // if no events are waiting then handle timers and then wait
   while (m_buffer->isEmpty()) {
+    m_consecutiveBufferEvents = 0;
     // handle timers first
     if (hasTimerExpired(event)) {
       return true;
@@ -148,11 +156,13 @@ bool EventQueue::processEvent(Event &event, double timeout, Stopwatch &timer)
     return false;
 
   case System:
+    ++m_consecutiveBufferEvents;
     return true;
 
   case User: {
     std::scoped_lock lock{m_mutex};
     event = removeEvent(dataID);
+    ++m_consecutiveBufferEvents;
     return true;
   }
 
@@ -357,6 +367,7 @@ Event EventQueue::removeEvent(uint32_t eventID)
 
 bool EventQueue::hasTimerExpired(Event &event)
 {
+  std::scoped_lock lock{m_mutex};
   // return true if there's a timer in the timer priority queue that
   // has expired.  if returning true then fill in event appropriately
   // and reset and reinsert the timer.
@@ -397,6 +408,7 @@ bool EventQueue::hasTimerExpired(Event &event)
 
 double EventQueue::getNextTimerTimeout() const
 {
+  std::scoped_lock lock{m_mutex};
   // return -1 if no timers, 0 if the top timer has expired, otherwise
   // the time until the top timer in the timer priority queue will
   // expire.

@@ -20,6 +20,7 @@
 #include <climits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <vector>
 
@@ -468,6 +469,10 @@ private:
   // flag whether or not we have broadcasting enabled and the computers to
   // which we should send broadcasted keys.
   bool m_keyboardBroadcasting = false;
+
+  // guard multi lock warnings
+  mutable std::mutex m_lockWarningMutex;
+  mutable bool m_shownLockWarning = false;
 
   // computer locking (former scroll lock)
   bool m_lockedToComputer = false;

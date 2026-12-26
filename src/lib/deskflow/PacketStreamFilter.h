@@ -97,6 +97,7 @@ private:
     std::unique_ptr<StreamChunker> transfer{};
   };
   void appendOutput(OutputPacket packet);
+  std::list<OutputPacket>::iterator findClipboardBeforePaste();
   OutputPacket takeNextOutput();
 
 private:

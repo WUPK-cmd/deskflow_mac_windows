@@ -111,6 +111,8 @@ private:
   EventIDList m_oldEventIDs;
 
   // timers
+  static constexpr uint32_t kMaxEventsBeforeTimerCheck = 16;
+  uint32_t m_consecutiveBufferEvents = 0;
   Stopwatch m_time;
   Timers m_timers;
   TimerQueue m_timerQueue;

@@ -12,6 +12,7 @@
 #include "deskflow/StreamChunker.h"
 #include "net/FingerprintDatabase.h"
 #include "net/NetworkAddress.h"
+#include "net/SecureListenSocket.h"
 #include "net/SecureSocket.h"
 #include "net/SecureUtils.h"
 #include "net/SocketMultiplexer.h"
@@ -337,6 +338,102 @@ void OutputLoopbackTests::realTcpStreamPreservesClipboardAndInputOrdering()
   QCOMPARE(packets[packets.size() - 2], QByteArray::fromHex("444d4d56014000f0"));
   QCOMPARE(peer->state(), QAbstractSocket::ConnectedState);
   stream.close();
+  events.drain();
+}
+
+void OutputLoopbackTests::concurrentSecureSocketHandshakes_completeIndependently()
+{
+  QTemporaryDir isolated;
+  QVERIFY(isolated.isValid());
+  Settings::setSettingsFile(isolated.filePath("settings.ini"));
+  Settings::setStateFile(isolated.filePath("state.ini"));
+
+  const auto pem = isolated.filePath("pair.pem");
+  deskflow::generatePemSelfSignedCert(pem);
+  Settings::setValue(Settings::Security::Certificate, pem);
+  QFile file(pem);
+  QVERIFY(file.open(QIODevice::ReadOnly));
+  const QSslCertificate certificate(file.readAll(), QSsl::Pem);
+  QVERIFY(!certificate.isNull());
+
+  FingerprintDatabase trusted;
+  trusted.addTrusted({QCryptographicHash::Sha256, certificate.digest(QCryptographicHash::Sha256)});
+  QVERIFY(QDir().mkpath(QFileInfo(Settings::tlsTrustedServersDb()).absolutePath()));
+  QVERIFY(QDir().mkpath(QFileInfo(Settings::tlsTrustedClientsDb()).absolutePath()));
+  QVERIFY(trusted.write(Settings::tlsTrustedServersDb()));
+  QVERIFY(trusted.write(Settings::tlsTrustedClientsDb()));
+
+  LoopbackEventQueue events;
+  SocketMultiplexer multiplexer;
+  SecureListenSocket listener(&events, &multiplexer, IArchNetwork::AddressFamily::INet, SecurityLevel::PeerAuth);
+
+  std::unique_ptr<NetworkAddress> listenAddr;
+  for (int port = 45100; port < 45200 && !listenAddr; ++port) {
+    auto candidate = std::make_unique<NetworkAddress>("127.0.0.1", port);
+    candidate->resolve();
+    try {
+      listener.bind(*candidate);
+      listenAddr = std::move(candidate);
+    } catch (...) {
+    }
+  }
+  QVERIFY(listenAddr != nullptr);
+
+  std::vector<std::unique_ptr<IDataSocket>> accepted;
+  int serverAccepted = 0;
+  int clientConnected = 0;
+  bool failed = false;
+
+  events.addHandler(EventTypes::ListenSocketConnecting, listener.getEventTarget(), [&](const Event &) {
+    if (auto sock = listener.accept()) {
+      auto *target = sock->getEventTarget();
+      events.addHandler(EventTypes::ClientListenerAccepted, target, [&](const Event &) { ++serverAccepted; });
+      events.addHandler(EventTypes::ClientListenerDisconnectedOnAccept, target, [&](const Event &) { failed = true; });
+      accepted.push_back(std::move(sock));
+    }
+  });
+
+  auto startClient = [&]() {
+    auto sock =
+        std::make_unique<SecureSocket>(&events, &multiplexer, IArchNetwork::AddressFamily::INet, SecurityLevel::PeerAuth);
+    sock->initSsl(false);
+    events.addHandler(EventTypes::DataSocketSecureConnected, sock->getEventTarget(), [&](const Event &) {
+      ++clientConnected;
+    });
+    events.addHandler(EventTypes::DataSocketConnectionFailed, sock->getEventTarget(), [&](const Event &) {
+      failed = true;
+    });
+    sock->connect(*listenAddr);
+    return sock;
+  };
+
+  auto clientA = startClient();
+  auto clientB = startClient();
+
+  QVERIFY(waitFor(events, [&] { return failed || (serverAccepted == 2 && clientConnected == 2); }));
+  QVERIFY(!failed);
+  QCOMPARE(accepted.size(), size_t(2));
+
+  clientA->write("PING1", 5);
+  clientB->write("PING2", 5);
+
+  std::string recv0;
+  std::string recv1;
+  QVERIFY(waitFor(events, [&] {
+    char buf[16];
+    if (uint32_t n = accepted[0]->read(buf, sizeof(buf)); n > 0)
+      recv0.append(buf, n);
+    if (uint32_t n = accepted[1]->read(buf, sizeof(buf)); n > 0)
+      recv1.append(buf, n);
+    return recv0.size() == 5 && recv1.size() == 5;
+  }));
+  QVERIFY((recv0 == "PING1" && recv1 == "PING2") || (recv0 == "PING2" && recv1 == "PING1"));
+
+  clientA->close();
+  clientB->close();
+  for (auto &sock : accepted)
+    sock->close();
+  listener.close();
   events.drain();
 }
 

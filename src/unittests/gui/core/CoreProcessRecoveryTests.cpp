@@ -115,6 +115,7 @@ private Q_SLOTS:
   void repeatedRestartWaitsForEarlyByeTransportClose();
   void defaultStopTargetsAdoptedCoreDuringModeSwitch();
   void startWhileAdoptedCoreClosingWaitsForTransportClose();
+  void missingKeyboardLayoutsRespectsClientLanguageSync();
 
 private:
   QTemporaryDir m_settings;
@@ -554,6 +555,42 @@ void CoreProcessRecoveryTests::startWhileAdoptedCoreClosingWaitsForTransportClos
     socket->disconnectFromServer();
   QTRY_COMPARE(daemon.starts(), 1);
   process.stop(Settings::ProcessMode::Service);
+}
+
+void CoreProcessRecoveryTests::missingKeyboardLayoutsRespectsClientLanguageSync()
+{
+  ServerConfig config;
+  CoreProcess process(config, endpoint(), endpoint());
+  QSignalSpy layoutsSpy(&process, &CoreProcess::missingKeyboardLayouts);
+
+  process.setMode(Settings::CoreMode::Client);
+  Settings::setValue(Settings::Client::LanguageSync, false);
+  QVERIFY(
+      QMetaObject::invokeMethod(
+          &process, "onCoreIpcMessageReceived", Qt::DirectConnection, Q_ARG(QString, QStringLiteral("missingKeyboardLayouts")),
+          Q_ARG(QString, QStringLiteral("zh"))
+      )
+  );
+  QCOMPARE(layoutsSpy.count(), 0);
+
+  Settings::setValue(Settings::Client::LanguageSync, true);
+  QVERIFY(
+      QMetaObject::invokeMethod(
+          &process, "onCoreIpcMessageReceived", Qt::DirectConnection, Q_ARG(QString, QStringLiteral("missingKeyboardLayouts")),
+          Q_ARG(QString, QStringLiteral("zh"))
+      )
+  );
+  QCOMPARE(layoutsSpy.count(), 1);
+
+  Settings::setValue(Settings::Client::LanguageSync, false);
+  process.setMode(Settings::CoreMode::Server);
+  QVERIFY(
+      QMetaObject::invokeMethod(
+          &process, "onCoreIpcMessageReceived", Qt::DirectConnection, Q_ARG(QString, QStringLiteral("missingKeyboardLayouts")),
+          Q_ARG(QString, QStringLiteral("zh"))
+      )
+  );
+  QCOMPARE(layoutsSpy.count(), 2);
 }
 
 QTEST_MAIN(CoreProcessRecoveryTests)

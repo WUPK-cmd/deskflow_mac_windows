@@ -747,7 +747,8 @@ void CoreProcess::onCoreIpcMessageReceived(const QString &command, const QString
     Q_EMIT retryIn(args.toInt());
   } else if (command == "peerFingerprint") {
     Q_EMIT peerFingerprint(args);
-  } else if (command == "missingKeyboardLayouts") {
+  } else if (command == "missingKeyboardLayouts" &&
+             (m_mode != Settings::CoreMode::Client || Settings::value(Settings::Client::LanguageSync).toBool())) {
     Q_EMIT missingKeyboardLayouts(args);
   }
 }

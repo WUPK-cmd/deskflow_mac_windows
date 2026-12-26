@@ -690,8 +690,6 @@ void OSXComputer::hideCursor()
   // appears to fix "mouse randomly not hiding" bug
   CGAssociateMouseAndMouseCursorPosition(true);
 
-  logCursorVisibility();
-
   m_cursorHidden = true;
 }
 

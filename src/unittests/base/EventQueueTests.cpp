@@ -10,7 +10,9 @@
 
 #include <QTest>
 
+#include <chrono>
 #include <memory>
+#include <thread>
 
 void EventQueueTests::initTestCase()
 {
@@ -62,6 +64,44 @@ void EventQueueTests::waitForReady_loopSignalledBeforeWait_returns()
   events.loop();
 
   events.waitForReady();
+}
+
+void EventQueueTests::continuousBufferedEvents_doNotStarveExpiredTimers()
+{
+  EventQueue events;
+  int userEventsHandled = 0;
+  bool timerFired = false;
+
+  auto *timer = events.newOneShotTimer(0.005, nullptr);
+  events.addHandler(EventTypes::Timer, timer, [&](const Event &) {
+    timerFired = true;
+    events.deleteTimer(timer);
+    timer = nullptr;
+    events.addEvent(Event(EventTypes::Quit));
+  });
+
+  // Keep the event buffer non-empty on every dispatch until the timer fires
+  // or a safety cap is reached. Without periodic timer checks in processEvent(),
+  // m_buffer->isEmpty() would stay false until the cap and timerFired would be false.
+  events.addHandler(EventTypes::ClientDisconnected, this, [&](const Event &) {
+    ++userEventsHandled;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (!timerFired && userEventsHandled < 200) {
+      events.addEvent(Event(EventTypes::ClientDisconnected, this));
+    } else if (!timerFired) {
+      events.addEvent(Event(EventTypes::Quit));
+    }
+  });
+
+  events.addEvent(Event(EventTypes::ClientDisconnected, this));
+  events.addEvent(Event(EventTypes::ClientDisconnected, this));
+  events.loop();
+
+  if (timer != nullptr) {
+    events.deleteTimer(timer);
+  }
+  QVERIFY2(timerFired, "expired timer was starved by continuous buffered events");
+  QVERIFY(userEventsHandled < 200);
 }
 
 QTEST_MAIN(EventQueueTests)

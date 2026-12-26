@@ -97,6 +97,7 @@ private:
   std::unique_ptr<Ssl> m_ssl;
   bool m_secureReady = false;
   bool m_fatal = false;
+  int m_secureRetry = 0;
   SecurityLevel m_securityLevel = SecurityLevel::Encrypted;
   QString m_verifiedPeerFingerprint;
 

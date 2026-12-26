@@ -23,6 +23,7 @@ private Q_SLOTS:
   void pendingPasteCoalescesMotionOnBusySocket();
   void pasteBurstIsBoundedAndBacksOff();
   void pasteThenLeaveDrainsOnSocketCompletion();
+  void superAndShiftInsertPasteAccelerateMotionAndHandoff();
   void pasteThenLeaveYieldsOnSynchronousStreams();
   void pasteThenLeavePreservesClipboardGenerations();
   void disconnectDuringPasteDropsPendingHandoff();

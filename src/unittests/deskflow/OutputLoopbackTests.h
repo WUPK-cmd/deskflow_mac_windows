@@ -14,6 +14,7 @@ class OutputLoopbackTests : public QObject
 private Q_SLOTS:
   void initTestCase();
   void realTcpStreamPreservesClipboardAndInputOrdering();
+  void concurrentSecureSocketHandshakes_completeIndependently();
   void pausedReceiverPreservesPriorityAndBulkPacing_data();
   void pausedReceiverPreservesPriorityAndBulkPacing();
 

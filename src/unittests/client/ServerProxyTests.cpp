@@ -22,6 +22,7 @@
 #include "deskflow/ProtocolUtil.h"
 #include "deskflow/StreamChunker.h"
 #include "io/IStream.h"
+#include "net/IDataSocket.h"
 #include "net/ISocketFactory.h"
 
 #include <QStandardPaths>
@@ -142,6 +143,91 @@ private:
   bool m_inputShutdown = false;
 };
 
+class InMemoryDataSocket : public IDataSocket
+{
+public:
+  explicit InMemoryDataSocket(IEventQueue *events) : IDataSocket(events)
+  {
+  }
+  void bind(const NetworkAddress &) override
+  {
+  }
+  void connect(const NetworkAddress &) override
+  {
+  }
+  bool isFatal() const override
+  {
+    return false;
+  }
+  void close() override
+  {
+    m_stream.close();
+  }
+  uint32_t read(void *buffer, uint32_t n) override
+  {
+    return m_stream.read(buffer, n);
+  }
+  void write(const void *buffer, uint32_t n) override
+  {
+    m_stream.write(buffer, n);
+  }
+  void flush() override
+  {
+  }
+  void shutdownInput() override
+  {
+    m_stream.shutdownInput();
+  }
+  void shutdownOutput() override
+  {
+    m_stream.shutdownOutput();
+  }
+  void *getEventTarget() const override
+  {
+    return const_cast<InMemoryDataSocket *>(this);
+  }
+  bool isReady() const override
+  {
+    return m_stream.isReady();
+  }
+  uint32_t getSize() const override
+  {
+    return m_stream.getSize();
+  }
+  void pushPacket(const std::string &payload)
+  {
+    char header[4];
+    qToBigEndian<quint32>(static_cast<quint32>(payload.size()), header);
+    m_stream.push(std::string(header, sizeof(header)) + payload);
+  }
+  std::string takeWritten()
+  {
+    return m_stream.takeWritten();
+  }
+
+private:
+  FakeStream m_stream;
+};
+
+class SingleSocketFactory : public ISocketFactory
+{
+public:
+  explicit SingleSocketFactory(InMemoryDataSocket *socket) : m_socket(socket)
+  {
+  }
+  IDataSocket *create(IArchNetwork::AddressFamily, SecurityLevel) const override
+  {
+    return m_socket;
+  }
+  IListenSocket *createListen(IArchNetwork::AddressFamily, SecurityLevel) const override
+  {
+    return nullptr;
+  }
+
+private:
+  InMemoryDataSocket *m_socket = nullptr;
+};
+
 class RecordingEventQueue : public IEventQueue
 {
 public:
@@ -168,7 +254,10 @@ public:
 
   bool dispatchEvent(const Event &event) override
   {
-    const auto handler = m_handlers.find(HandlerKey{event.getType(), event.getTarget()});
+    auto handler = m_handlers.find(HandlerKey{event.getType(), event.getTarget()});
+    if (handler == m_handlers.end()) {
+      handler = m_handlers.find(HandlerKey{EventTypes::Unknown, event.getTarget()});
+    }
     if (handler == m_handlers.end()) {
       return false;
     }
@@ -563,6 +652,9 @@ const Client::DisconnectRequest *disconnectRequest(const RecordingEventQueue &ev
 
 void ServerProxyTests::initTestCase()
 {
+#ifdef Q_OS_WIN
+  m_arch.init();
+#endif
   QStandardPaths::setTestModeEnabled(true);
   static QTemporaryDir settings;
   QVERIFY(settings.isValid());
@@ -643,6 +735,93 @@ void ServerProxyTests::clipboardReturn_preservesEntrySequenceAndBytes()
   ProtocolUtil::writef(&expected, kMsgDClipboard, 1, 0x12345678, ChunkType::DataChunk, payload.get());
   ProtocolUtil::writef(&expected, kMsgDClipboard, 1, 0x12345678, ChunkType::DataEnd, &empty);
   QCOMPARE(receiver.stream.takeWritten(), expected.takeWritten());
+}
+
+void ServerProxyTests::sendClipboard_exactLimitIsAcceptedAndOverLimitIsRejected()
+{
+  class ClipboardPlatformComputer : public InertPlatformComputer
+  {
+  public:
+    using InertPlatformComputer::InertPlatformComputer;
+    std::string text;
+    IClipboard::Time timestamp = 1;
+    bool getClipboard(ClipboardID, IClipboard *dst) const override
+    {
+      if (!dst || !dst->open(timestamp))
+        return false;
+      dst->empty();
+      dst->add(IClipboard::Format::Text, text);
+      dst->close();
+      return true;
+    }
+  };
+
+  Settings::setValue(Settings::Security::TlsEnabled, false);
+  Settings::setValue(Settings::Core::Interface, QString());
+
+  class TestClient : public Client
+  {
+  public:
+    using Client::Client;
+    void handshakeComplete() override
+    {
+    }
+  };
+
+  RecordingEventQueue events;
+  auto *platform = new ClipboardPlatformComputer(&events);
+  deskflow::Computer computer(platform, &events);
+  auto *rawSocket = new InMemoryDataSocket(&events);
+  TestClient client(
+      &events, "mac-client", NetworkAddress("127.0.0.1", 24800), new SingleSocketFactory(rawSocket), &computer
+  );
+  client.connect();
+
+  QVERIFY(events.dispatchEvent(Event(EventTypes::DataSocketConnected, rawSocket->getEventTarget())));
+
+  FakeStream builder;
+  std::string hello = std::string("Barrier") + kMsgHelloArgs;
+  ProtocolUtil::writef(&builder, hello.c_str(), kProtocolMajorVersion, 6);
+  rawSocket->pushPacket(builder.takeWritten());
+  QVERIFY(events.dispatchEvent(Event(EventTypes::StreamInputReady, rawSocket->getEventTarget())));
+
+  OptionsList options{kOptionClipboardSharing, 1, kOptionClipboardSharingSize, 1};
+  ProtocolUtil::writef(&builder, kMsgDSetOptions, &options);
+  rawSocket->pushPacket(builder.takeWritten());
+  QVERIFY(events.dispatchEvent(Event(EventTypes::StreamInputReady, rawSocket->getEventTarget())));
+  QCOMPARE(client.getMaximumClipboardReceiveSizeBytes(), size_t(1024));
+  rawSocket->takeWritten();
+
+  Clipboard probe;
+  QVERIFY(probe.open(1));
+  QVERIFY(probe.empty());
+  probe.add(IClipboard::Format::Text, "");
+  probe.close();
+  const size_t overhead = probe.marshall().size();
+  QVERIFY(overhead < 1024);
+
+  // Exact 1024-byte marshalled clipboard must be accepted and streamed.
+  platform->text = std::string(1024 - overhead, 'A');
+  platform->timestamp = 10;
+  IComputer::ClipboardInfo grabInfo{kClipboardClipboard, 1};
+  QVERIFY(events.dispatchEvent(
+      Event(EventTypes::ClipboardGrabbed, computer.getEventTarget(), &grabInfo, Event::EventFlags::DontFreeData)
+  ));
+  events.dispatchEvent(Event(EventTypes::Timer, events.timer()));
+  const auto exactSent = QByteArray::fromStdString(rawSocket->takeWritten());
+  QVERIFY(exactSent.contains("CCLP"));
+  QVERIFY(exactSent.contains("DCLP"));
+
+  // 1025-byte marshalled clipboard exceeds the 1 KB limit and must not send DCLP.
+  platform->text = std::string(1025 - overhead, 'B');
+  platform->timestamp = 20;
+  QVERIFY(events.dispatchEvent(
+      Event(EventTypes::ClipboardGrabbed, computer.getEventTarget(), &grabInfo, Event::EventFlags::DontFreeData)
+  ));
+  events.dispatchEvent(Event(EventTypes::Timer, events.timer()));
+  const auto overSent = QByteArray::fromStdString(rawSocket->takeWritten());
+  QVERIFY(overSent.contains("CCLP"));
+  QVERIFY(!overSent.contains("DCLP"));
 }
 
 void ServerProxyTests::typingBurst_preservesKeysRepeatsAndReleases()

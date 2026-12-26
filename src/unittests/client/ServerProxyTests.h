@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "arch/Arch.h"
 #include "base/Log.h"
 
 #include <QObject>
@@ -20,6 +21,7 @@ private Q_SLOTS:
   void handleData_incompleteMessage_queuesDisconnectRequest();
   void parseHandshakeMessage_protocolError_queuesRefusalRequest();
   void clipboardReturn_preservesEntrySequenceAndBytes();
+  void sendClipboard_exactLimitIsAcceptedAndOverLimitIsRejected();
   void typingBurst_preservesKeysRepeatsAndReleases();
   void controlMapping_preservesSideAndReleases();
   void pasteThenLeave_usesCurrentClipboardBeforeMappedKey();
@@ -35,5 +37,6 @@ private Q_SLOTS:
   void mouseMove_absoluteThenRelative_flushesAbsoluteFirst();
 
 private:
+  Arch m_arch;
   Log m_log;
 };

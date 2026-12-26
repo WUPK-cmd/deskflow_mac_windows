@@ -619,6 +619,96 @@ void OutputSchedulingTests::pasteThenLeaveDrainsOnSocketCompletion()
   QCOMPARE(packets.last(3), (QList<QByteArray>{clipboard(ChunkType::DataEnd, ""), paste, leave}));
 }
 
+void OutputSchedulingTests::superAndShiftInsertPasteAccelerateMotionAndHandoff()
+{
+  const std::string lang = "zh";
+  // 1) Win/Command+V sequence: Super press is an ordered barrier on its own,
+  //    but once completed by V, motion passes the image and CLeave batches it.
+  {
+    RecordingEventQueue events;
+    BufferedStream stream;
+    PacketStreamFilter filter(&events, &stream, false);
+    constexpr int chunks = 32;
+    StreamChunker::sendClipboard(&filter, std::make_shared<const std::string>(chunks * 16384, 'w'), 0, 9);
+    stream.completeOutput(events, false);
+    QCOMPARE(stream.packets().size(), 2);
+
+    const auto superDown = message(kMsgDKeyDown, kKeySuper_L, 0, 0x5b, &lang);
+    const auto vDown = message(kMsgDKeyDown, 'v', KeyModifierSuper, 0x2f, &lang);
+    const auto vUp = message(kMsgDKeyUp, 'v', KeyModifierSuper, 0x2f);
+    const auto superUp = message(kMsgDKeyUp, kKeySuper_L, 0, 0x5b);
+    const auto move1 = position(10, 20);
+    const auto move2 = position(30, 40);
+    const auto leave = message(kMsgCLeave);
+
+    write(filter, superDown);
+    write(filter, vDown);
+    stream.makeBusy();
+    write(filter, move1);
+    write(filter, vUp);
+    write(filter, superUp);
+    write(filter, move2);
+    write(filter, leave);
+
+    stream.completeOutput(events, false);
+    events.expireTimers();
+    for (int i = 0; i < chunks && filter.hasPendingOutput(); ++i)
+      stream.completeOutput(events, false);
+    QVERIFY(!filter.hasPendingOutput());
+
+    const auto packets = stream.packets();
+    const auto endIdx = packets.indexOf(clipboard(ChunkType::DataEnd, "", 0, 9));
+    const auto moveIdx = packets.indexOf(move2);
+    QVERIFY(moveIdx >= 0 && moveIdx < endIdx);
+    QCOMPARE(packets.count(clipboard(ChunkType::DataChunk, std::string(16384, 'w'), 0, 9)), chunks);
+    QCOMPARE(
+        packets.last(6),
+        (QList<QByteArray>{clipboard(ChunkType::DataEnd, "", 0, 9), superDown, vDown, vUp, superUp, leave})
+    );
+  }
+
+  // 2) Shift+Insert sequence: Shift press already overtakes bulk; Insert completes
+  //    the paste barrier while still permitting motion and leave batching.
+  {
+    RecordingEventQueue events;
+    BufferedStream stream;
+    PacketStreamFilter filter(&events, &stream, false);
+    constexpr int chunks = 24;
+    StreamChunker::sendClipboard(&filter, std::make_shared<const std::string>(chunks * 16384, 'i'), 0, 10);
+    stream.completeOutput(events, false);
+
+    const auto shiftDown = message(kMsgDKeyDown, kKeyShift_L, 0, 0x2a, &lang);
+    const auto insDown = message(kMsgDKeyDown, kKeyInsert, KeyModifierShift, 0x52, &lang);
+    const auto insUp = message(kMsgDKeyUp, kKeyInsert, KeyModifierShift, 0x52);
+    const auto shiftUp = message(kMsgDKeyUp, kKeyShift_L, 0, 0x2a);
+    const auto move = position(55, 66);
+    const auto leave = message(kMsgCLeave);
+
+    write(filter, shiftDown);
+    write(filter, insDown);
+    write(filter, move);
+    write(filter, insUp);
+    write(filter, shiftUp);
+    write(filter, leave);
+
+    stream.completeOutput(events, false);
+    events.expireTimers();
+    for (int i = 0; i < chunks && filter.hasPendingOutput(); ++i)
+      stream.completeOutput(events, false);
+    QVERIFY(!filter.hasPendingOutput());
+
+    const auto packets = stream.packets();
+    const auto endIdx = packets.indexOf(clipboard(ChunkType::DataEnd, "", 0, 10));
+    const auto moveIdx = packets.indexOf(move);
+    QVERIFY(moveIdx >= 0 && moveIdx < endIdx);
+    QCOMPARE(packets.count(clipboard(ChunkType::DataChunk, std::string(16384, 'i'), 0, 10)), chunks);
+    QCOMPARE(
+        packets.last(5),
+        (QList<QByteArray>{clipboard(ChunkType::DataEnd, "", 0, 10), insDown, insUp, shiftUp, leave})
+    );
+  }
+}
+
 void OutputSchedulingTests::pasteThenLeaveYieldsOnSynchronousStreams()
 {
   RecordingEventQueue events;

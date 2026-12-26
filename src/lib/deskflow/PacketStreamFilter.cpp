@@ -158,10 +158,10 @@ void PacketStreamFilter::write(const void *buffer, uint32_t count)
       m_output.insert(start, std::move(packet));
     }
   } else {
-    // Save the insertion point before appending V. Only motion may use it
-    // until the next action. Repeats and releases stay behind the paste.
+    // Save the insertion point before appending a paste chord. Only motion may
+    // use it until the next action. Repeats and releases stay behind the paste.
     if (order == InputOrder::Paste)
-      m_motionBeforePaste = m_firstTrailingClipboard;
+      m_motionBeforePaste = findClipboardBeforePaste();
     else if (order != InputOrder::PasteTail)
       m_motionBeforePaste = m_output.end();
     appendOutput(std::move(packet));
@@ -177,6 +177,36 @@ void PacketStreamFilter::appendOutput(OutputPacket packet)
     m_firstTrailingClipboard = m_output.end();
   else if (m_firstTrailingClipboard == m_output.end())
     m_firstTrailingClipboard = std::prev(m_output.end());
+}
+
+std::list<PacketStreamFilter::OutputPacket>::iterator PacketStreamFilter::findClipboardBeforePaste()
+{
+  if (m_firstTrailingClipboard != m_output.end())
+    return m_firstTrailingClipboard;
+
+  // Super/Meta presses remain ordered barriers on their own, so look past a
+  // leading Super/Meta press when it is immediately completed by V to form a paste.
+  auto it = m_output.end();
+  while (it != m_output.begin()) {
+    const auto prev = std::prev(it);
+    const auto &pkt = prev->data;
+    if (pkt.size() < 8)
+      break;
+    const bool pressOrRepeat = memcmp(pkt.data(), kMsgDKeyDown1_0, 4) == 0 ||
+                               memcmp(pkt.data(), kMsgDKeyDown, 4) == 0 || memcmp(pkt.data(), kMsgDKeyRepeat, 4) == 0;
+    const auto key = (uint32_t(pkt[4]) << 8) | uint32_t(pkt[5]);
+    const auto mask = (uint32_t(pkt[6]) << 8) | uint32_t(pkt[7]);
+    const bool superOrMeta = key == kKeySuper_L || key == kKeySuper_R || key == kKeyMeta_L || key == kKeyMeta_R;
+    constexpr auto otherModifiers = KeyModifierControl | KeyModifierAlt | KeyModifierAltGr | KeyModifierShift;
+    if (!pressOrRepeat || !superOrMeta || (mask & otherModifiers) != 0)
+      break;
+    it = prev;
+  }
+
+  auto clip = it;
+  while (clip != m_output.begin() && std::prev(clip)->clipboard)
+    --clip;
+  return clip != it ? clip : m_output.end();
 }
 
 void PacketStreamFilter::queueClipboard(StreamChunker transfer)
@@ -243,12 +273,20 @@ PacketStreamFilter::InputOrder PacketStreamFilter::inputOrder(const uint8_t *dat
   const auto mask = (uint32_t(data[6]) << 8) | uint32_t(data[7]);
   constexpr auto dependencyModifiers =
       KeyModifierControl | KeyModifierAlt | KeyModifierMeta | KeyModifierSuper | KeyModifierAltGr;
+  const auto chordMask = mask & (dependencyModifiers | KeyModifierShift);
   const bool control = key == kKeyControl_L || key == kKeyControl_R;
+  const bool superOrMeta = key == kKeySuper_L || key == kKeySuper_R || key == kKeyMeta_L || key == kKeyMeta_R;
+  const bool shift = key == kKeyShift_L || key == kKeyShift_R;
   const bool v = key == 'v' || key == 'V';
-  const bool plainControl = (mask & (dependencyModifiers | KeyModifierShift)) == KeyModifierControl;
-  if (m_motionBeforePaste != m_output.end() && ((up && (control || v)) || (repeat && v && plainControl)))
+  const bool insertKey = key == kKeyInsert || key == kKeyKP_Insert;
+  const bool plainControl = chordMask == KeyModifierControl;
+  const bool plainSuperOrMeta = chordMask == KeyModifierSuper || chordMask == KeyModifierMeta;
+  const bool plainShift = chordMask == KeyModifierShift;
+  const bool pasteCombo = ((plainControl || plainSuperOrMeta) && v) || (plainShift && insertKey);
+  if (m_motionBeforePaste != m_output.end() &&
+      ((up && (control || superOrMeta || shift || v || insertKey)) || (repeat && pasteCombo)))
     return InputOrder::PasteTail;
-  if (down && v && plainControl)
+  if (down && pasteCombo)
     return InputOrder::Paste;
 
   // Ctrl alone and Select All do not read or replace the clipboard. A queued
