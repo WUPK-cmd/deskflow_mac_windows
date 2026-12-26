@@ -69,12 +69,20 @@ private:
   bool readMore();
   void rejectInput();
   void writePacket(const void *buffer, uint32_t count, bool paceBulk = true);
+  void writeHandoffBatch();
   void drainOutput();
   void cancelOutput();
   void startBulkTimer();
   void cancelBulkTimer();
   void updateBulkPacing();
-  static bool isPriorityInput(const uint8_t *data, uint32_t count);
+  enum class InputOrder
+  {
+    Ordered,
+    Priority,
+    Paste,
+    PasteTail
+  };
+  InputOrder inputOrder(const uint8_t *data, uint32_t count) const;
 
   using Clock = std::chrono::steady_clock;
   void reportStats(Clock::time_point now);
@@ -83,6 +91,8 @@ private:
     std::vector<uint8_t> data;
     bool position;
     bool clipboard;
+    bool beforePasteAndLeave = false;
+    uint8_t pasteBurstLeft = 0;
     Clock::time_point moveQueuedAt{};
     std::unique_ptr<StreamChunker> transfer{};
   };
@@ -98,11 +108,14 @@ private:
   OutputStats m_stats;
   Clock::time_point m_nextReport;
   std::list<OutputPacket> m_output;
-  // Input may pass only the uninterrupted run of clipboard chunks at the tail.
+  // Normal priority input can pass only a trailing run of clipboard chunks.
   std::list<OutputPacket>::iterator m_firstTrailingClipboard = m_output.end();
+  // Only button-free motion can pass an image followed by a pending Ctrl+V.
+  std::list<OutputPacket>::iterator m_motionBeforePaste = m_output.end();
   std::bitset<256> m_mouseButtons;
   bool m_outputShutdown = false;
   static constexpr int kNormalBulkDelayMs = 5;
+  static constexpr uint8_t kPasteBurstChunks = 4;
   int m_bulkDelayMs = kNormalBulkDelayMs;
   int m_clearTurns = 0;
   bool m_interactiveTurn = false;

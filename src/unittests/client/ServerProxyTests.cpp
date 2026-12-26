@@ -12,18 +12,22 @@
 #include "client/ServerProxy.h"
 #include "client/ServerProxy1_8.h"
 #include "deskflow/AppUtil.h"
+#include "deskflow/Clipboard.h"
 #include "deskflow/ClipboardChunk.h"
 #include "deskflow/Computer.h"
 #include "deskflow/OptionTypes.h"
+#include "deskflow/PacketStreamFilter.h"
 #include "deskflow/PlatformComputer.h"
 #include "deskflow/ProtocolTypes.h"
 #include "deskflow/ProtocolUtil.h"
+#include "deskflow/StreamChunker.h"
 #include "io/IStream.h"
 #include "net/ISocketFactory.h"
 
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QtEndian>
 
 #include <algorithm>
 #include <cstdint>
@@ -449,8 +453,12 @@ public:
   {
     calls.push_back(QString("move:%1,%2").arg(x).arg(y));
   }
-  void setClipboard(ClipboardID, const IClipboard *) override
+  std::string clipboardBytes;
+  std::vector<std::string> pasted;
+  void setClipboard(ClipboardID id, const IClipboard *clipboard) override
   {
+    if (id == kClipboardClipboard)
+      clipboardBytes = IClipboard::marshall(clipboard);
     calls.push_back("clipboard");
   }
   void mouseRelativeMove(int32_t x, int32_t y) override
@@ -477,6 +485,10 @@ public:
   void keyDown(KeyID key, KeyModifierMask mask, KeyButton button, const std::string &language) override
   {
     keys.push_back({KeyEvent::Down, key, mask, button, 1, language});
+    if (key == 'v' && mask == KeyModifierSuper) {
+      pasted.push_back(clipboardBytes);
+      calls.push_back("paste");
+    }
   }
   void keyRepeat(KeyID key, KeyModifierMask mask, int32_t count, KeyButton button, const std::string &language) override
   {
@@ -681,6 +693,55 @@ void ServerProxyTests::controlMapping_preservesSideAndReleases()
       {Key::Up, 'a', 0, 0x1e, 1, {}}
   };
   QVERIFY(receiver.client.keys == expected);
+}
+
+void ServerProxyTests::pasteThenLeave_usesCurrentClipboardBeforeMappedKey()
+{
+  ProtocolReceiver<ServerProxy1_8> receiver;
+  OptionsList options{kOptionModifierMapForControl, kKeyModifierIDSuper};
+  receiver.send(kMsgDSetOptions, &options);
+  receiver.pump();
+
+  RecordingEventQueue events;
+  FakeStream wire;
+  PacketStreamFilter sender(&events, &wire, false);
+  const std::string language = "zh";
+  std::vector<std::string> expected;
+  for (int generation = 1; generation <= 2; ++generation) {
+    ProtocolUtil::writef(&sender, kMsgCEnter, 10, 20, generation, 0);
+    Clipboard image;
+    QVERIFY(image.open(0));
+    QVERIFY(image.empty());
+    image.add(IClipboard::Format::Text, "图片 " + std::to_string(generation));
+    image.add(IClipboard::Format::Bitmap, std::string(256 * 1024 + 3, generation == 1 ? '\0' : 'B'));
+    image.close();
+    expected.push_back(image.marshall());
+    StreamChunker::sendClipboard(&sender, std::make_shared<const std::string>(expected.back()), kClipboardClipboard, 0);
+    ProtocolUtil::writef(&sender, kMsgDKeyDown, kKeyControl_L, KeyModifierControl, 0x1d, &language);
+    ProtocolUtil::writef(&sender, kMsgDKeyDown, 'v', KeyModifierControl, 0x2f, &language);
+    ProtocolUtil::writef(&sender, kMsgDKeyUp, 'v', KeyModifierControl, 0x2f);
+    ProtocolUtil::writef(&sender, kMsgDKeyUp, kKeyControl_L, 0, 0x1d);
+    ProtocolUtil::writef(&sender, kMsgCLeave);
+  }
+  for (int i = 0; i < 64 && sender.hasPendingOutput(); ++i)
+    QVERIFY(events.dispatchEvent(Event(EventTypes::Timer, events.timer())));
+  QVERIFY(!sender.hasPendingOutput());
+
+  // Feed the sender's length-prefixed messages through the v1.8 client parser.
+  // Record the contents at Command+V, before leave or a later image can replace them.
+  const auto bytes = wire.takeWritten();
+  for (size_t offset = 0; offset < bytes.size();) {
+    QVERIFY(bytes.size() - offset >= sizeof(quint32));
+    const auto size = qFromBigEndian<quint32>(bytes.data() + offset);
+    offset += sizeof(quint32);
+    QVERIFY(size > 0 && size <= bytes.size() - offset);
+    receiver.stream.push(bytes.substr(offset, size));
+    offset += size;
+  }
+  receiver.pump();
+  QVERIFY(receiver.client.pasted == expected);
+  const QStringList onePass{"enter", "clipboard", "paste", "keyUp", "keyUp", "leave"};
+  QCOMPARE(receiver.client.calls, onePass + onePass);
 }
 
 void ServerProxyTests::mouseMove_idleBatch_coalescesToLatest()

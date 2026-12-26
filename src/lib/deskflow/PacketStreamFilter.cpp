@@ -12,6 +12,7 @@
 #include "deskflow/Microphone.h"
 #include "deskflow/ProtocolTypes.h"
 #include "deskflow/StreamChunker.h"
+#include <QtEndian>
 #include <QtGlobal>
 #include <algorithm>
 
@@ -120,7 +121,8 @@ void PacketStreamFilter::write(const void *buffer, uint32_t count)
   if (count == 8 && memcmp(data, kMsgDMouseMove, 4) == 0)
     packet.moveQueuedAt = Clock::now();
   const bool micAck = count == 4 && memcmp(data, deskflow::Microphone::kAckMessage, 4) == 0;
-  if (micAck || (count == 4 && memcmp(data, kMsgCKeepAlive, 4) == 0)) {
+  const bool heartbeat = count == 4 && memcmp(data, kMsgCKeepAlive, 4) == 0;
+  if (micAck || heartbeat) {
     // Heartbeats and count-only audio acknowledgements have no dependency on
     // a clipboard, paste or no-op reply. Never merge two acknowledgements.
     if (micAck) {
@@ -128,10 +130,23 @@ void PacketStreamFilter::write(const void *buffer, uint32_t count)
       m_interactiveTurn = true;
     }
     m_output.push_front(std::move(packet));
-  } else if (isPriorityInput(data, count)) {
-    // Cross only trailing unsent clipboard packets. Earlier input and modified
-    // keyboard chords remain barriers, preserving their relative order.
-    const auto start = m_firstTrailingClipboard;
+  } else if (const auto order = inputOrder(data, count); order == InputOrder::Priority) {
+    // A paste needs the new contents. Moving without a button down does not.
+    // Keep clicks, dragging and screen changes on the original side of the paste.
+    const bool freeMotion =
+        packet.position || (count == 8 && memcmp(data, kMsgDMouseRelMove, 4) == 0 && m_mouseButtons.none());
+    if (!freeMotion && m_motionBeforePaste != m_output.end()) {
+      // Until a dependent action is waiting, keep pacing the image normally.
+      // Filling the socket early would delay motion even if it jumps the queue.
+      if (m_motionBeforePaste->transfer) {
+        if (count == 4 && memcmp(data, kMsgCLeave, 4) == 0)
+          m_motionBeforePaste->beforePasteAndLeave = true;
+        else
+          m_motionBeforePaste->pasteBurstLeft = kPasteBurstChunks;
+      }
+      m_motionBeforePaste = m_output.end();
+    }
+    const auto start = m_motionBeforePaste != m_output.end() ? m_motionBeforePaste : m_firstTrailingClipboard;
     if (start != m_output.end()) {
       ++m_stats.priorityPasses;
       m_interactiveTurn = true;
@@ -143,6 +158,12 @@ void PacketStreamFilter::write(const void *buffer, uint32_t count)
       m_output.insert(start, std::move(packet));
     }
   } else {
+    // Save the insertion point before appending V. Only motion may use it
+    // until the next action. Repeats and releases stay behind the paste.
+    if (order == InputOrder::Paste)
+      m_motionBeforePaste = m_firstTrailingClipboard;
+    else if (order != InputOrder::PasteTail)
+      m_motionBeforePaste = m_output.end();
     appendOutput(std::move(packet));
   }
   m_stats.peakQueueDepth = std::max(m_stats.peakQueueDepth, m_output.size());
@@ -167,6 +188,7 @@ void PacketStreamFilter::queueClipboard(StreamChunker transfer)
   }
   OutputPacket packet{{}, false, true};
   packet.transfer = std::make_unique<StreamChunker>(std::move(transfer));
+  m_motionBeforePaste = m_output.end();
   appendOutput(std::move(packet));
   m_stats.peakQueueDepth = std::max(m_stats.peakQueueDepth, m_output.size());
   drainOutput();
@@ -184,55 +206,65 @@ PacketStreamFilter::OutputStats PacketStreamFilter::outputStats() const
   return m_stats;
 }
 
-bool PacketStreamFilter::isPriorityInput(const uint8_t *data, uint32_t count)
+PacketStreamFilter::InputOrder PacketStreamFilter::inputOrder(const uint8_t *data, uint32_t count) const
 {
   if (count < 4)
-    return false;
+    return InputOrder::Ordered;
 
   // Hide/show must stay ordered with pointer events on both sides of a
   // switch. Neither needs to wait for the remaining chunks of an image.
   if (memcmp(data, kMsgCEnter, 4) == 0 || memcmp(data, kMsgCLeave, 4) == 0)
-    return true;
+    return InputOrder::Priority;
 
   // After a display change the client ignores motion until its new shape
   // is acknowledged. Neither leg of that exchange depends on the clipboard.
   if ((count == 18 && memcmp(data, kMsgDInfo, 4) == 0) || (count == 4 && memcmp(data, kMsgCInfoAck, 4) == 0))
-    return true;
+    return InputOrder::Priority;
 
   // A microphone frame queued behind a paced clipboard would also hold
   // every subsequent mouse move there. Keep frames in input order, after
   // entry and any paste, but ahead of trailing unsent clipboard chunks.
   if (count == 8 + deskflow::Microphone::kFrameBytes && memcmp(data, deskflow::Microphone::kFrameMessage, 4) == 0)
-    return true;
+    return InputOrder::Priority;
 
   if (memcmp(data, kMsgDMouseMove, 4) == 0 || memcmp(data, kMsgDMouseRelMove, 4) == 0 ||
       memcmp(data, kMsgDMouseDown, 4) == 0 || memcmp(data, kMsgDMouseUp, 4) == 0 ||
       memcmp(data, kMsgDMouseWheel, 4) == 0)
-    return true;
+    return InputOrder::Priority;
 
   // All supported key formats retain key and modifier fields at these offsets,
   // including legacy key messages and language-bearing DKDL/DKRP messages.
-  const bool keyMessage = memcmp(data, kMsgDKeyDown1_0, 4) == 0 || memcmp(data, kMsgDKeyDown, 4) == 0 ||
-                          memcmp(data, kMsgDKeyRepeat, 4) == 0 || memcmp(data, kMsgDKeyUp, 4) == 0;
-  if (!keyMessage || count < 8)
-    return false;
+  const bool down = memcmp(data, kMsgDKeyDown1_0, 4) == 0 || memcmp(data, kMsgDKeyDown, 4) == 0;
+  const bool up = (count == 8 || count == 10) && memcmp(data, kMsgDKeyUp, 4) == 0;
+  const bool repeat = memcmp(data, kMsgDKeyRepeat, 4) == 0;
+  if (count < 8 || (!down && !up && !repeat))
+    return InputOrder::Ordered;
   const auto key = (uint32_t(data[4]) << 8) | uint32_t(data[5]);
   const auto mask = (uint32_t(data[6]) << 8) | uint32_t(data[7]);
   constexpr auto dependencyModifiers =
       KeyModifierControl | KeyModifierAlt | KeyModifierMeta | KeyModifierSuper | KeyModifierAltGr;
-  // A standalone Ctrl release cannot paste. The insertion point still keeps it
-  // behind any earlier chord, key press or clipboard ownership change.
-  if ((count == 8 || count == 10) && memcmp(data, kMsgDKeyUp, 4) == 0 &&
-      (key == kKeyControl_L || key == kKeyControl_R) && !(mask & (dependencyModifiers & ~KeyModifierControl)))
-    return true;
+  const bool control = key == kKeyControl_L || key == kKeyControl_R;
+  const bool v = key == 'v' || key == 'V';
+  const bool plainControl = (mask & (dependencyModifiers | KeyModifierShift)) == KeyModifierControl;
+  if (m_motionBeforePaste != m_output.end() && ((up && (control || v)) || (repeat && v && plainControl)))
+    return InputOrder::PasteTail;
+  if (down && v && plainControl)
+    return InputOrder::Paste;
+
+  // Ctrl alone and Select All do not read or replace the clipboard. A queued
+  // paste still prevents their releases from passing the corresponding press.
+  if (control && !(mask & (dependencyModifiers & ~KeyModifierControl)))
+    return InputOrder::Priority;
+  if ((key == 'a' || key == 'A') && plainControl)
+    return InputOrder::Priority;
   if (mask & dependencyModifiers)
-    return false;
-  if ((key >= kKeyControl_L && key <= kKeyControl_R) || (key >= kKeyMeta_L && key <= kKeySuper_R) || key == kKeyAltGr)
-    return false;
+    return InputOrder::Ordered;
+  if ((key >= kKeyMeta_L && key <= kKeySuper_R) || key == kKeyAltGr)
+    return InputOrder::Ordered;
   if ((mask & KeyModifierShift) &&
       (key == kKeyInsert || key == kKeyDelete || key == kKeyKP_Insert || key == kKeyKP_Delete))
-    return false;
-  return true;
+    return InputOrder::Ordered;
+  return InputOrder::Priority;
 }
 
 void PacketStreamFilter::writePacket(const void *buffer, uint32_t count, bool paceBulk)
@@ -240,10 +272,7 @@ void PacketStreamFilter::writePacket(const void *buffer, uint32_t count, bool pa
   constexpr uint32_t headerSize = 4;
   constexpr uint32_t smallPayloadSize = 64;
   uint8_t packet[headerSize + smallPayloadSize];
-  packet[0] = static_cast<uint8_t>(count >> 24);
-  packet[1] = static_cast<uint8_t>(count >> 16);
-  packet[2] = static_cast<uint8_t>(count >> 8);
-  packet[3] = static_cast<uint8_t>(count);
+  qToBigEndian<quint32>(count, packet);
 
   // Enqueue small input packets in one write so the socket cannot send the header alone.
   if (count <= smallPayloadSize) {
@@ -273,8 +302,17 @@ PacketStreamFilter::OutputPacket PacketStreamFilter::takeNextOutput()
   }
   if (m_firstTrailingClipboard == m_output.begin())
     ++m_firstTrailingClipboard;
+  if (m_motionBeforePaste == m_output.begin()) {
+    ++m_motionBeforePaste;
+    if (m_motionBeforePaste != m_output.end() && !m_motionBeforePaste->clipboard)
+      m_motionBeforePaste = m_output.end();
+  }
   auto packet = std::move(m_output.front());
   m_output.pop_front();
+  // Two clipboard IDs can refer to the same native snapshot. Continue only
+  // through adjacent transfers. The paste itself stops this at its generation.
+  if (packet.beforePasteAndLeave && !m_output.empty() && m_output.front().transfer)
+    m_output.front().beforePasteAndLeave = true;
   if (packet.moveQueuedAt != Clock::time_point{}) {
     const auto now = Clock::now();
     const auto wait = std::chrono::duration_cast<std::chrono::microseconds>(now - packet.moveQueuedAt);
@@ -301,6 +339,25 @@ void PacketStreamFilter::reportStats(Clock::time_point now)
   );
 }
 
+void PacketStreamFilter::writeHandoffBatch()
+{
+  // Once leave is queued after paste, no further pointer input can pass
+  // this image. Group a bounded number of unchanged, length-prefixed frames
+  // into one socket write. Never include a key or a control message.
+  constexpr int maxFrames = 8;
+  std::vector<uint8_t> bytes;
+  for (int i = 0; i < maxFrames && !m_output.empty() && m_output.front().beforePasteAndLeave; ++i) {
+    auto packet = takeNextOutput();
+    const auto offset = bytes.size();
+    if (i == 0)
+      bytes.reserve(maxFrames * (sizeof(quint32) + packet.data.size()));
+    bytes.resize(offset + sizeof(quint32));
+    qToBigEndian<quint32>(static_cast<quint32>(packet.data.size()), bytes.data() + offset);
+    bytes.insert(bytes.end(), packet.data.begin(), packet.data.end());
+  }
+  getStream()->write(bytes.data(), static_cast<uint32_t>(bytes.size()));
+}
+
 void PacketStreamFilter::drainOutput()
 {
   // A buffered socket resumes here on output completion. Unbuffered streams can
@@ -308,6 +365,16 @@ void PacketStreamFilter::drainOutput()
   while (!m_outputShutdown && !m_output.empty() && !getStream()->hasPendingOutput()) {
     if (m_output.front().clipboard && m_bulkTimer)
       break;
+    if (m_output.front().beforePasteAndLeave) {
+      writeHandoffBatch();
+      // Buffered sockets already yield until StreamOutputFlushed. For a
+      // synchronous stream, yield to the event loop between batches instead.
+      if (getStream()->hasPendingOutput())
+        break;
+      if (!m_output.empty() && m_output.front().beforePasteAndLeave)
+        startBulkTimer();
+      continue;
+    }
     auto packet = takeNextOutput();
     writePacket(packet.data.data(), static_cast<uint32_t>(packet.data.size()));
   }
@@ -317,8 +384,15 @@ void PacketStreamFilter::startBulkTimer()
 {
   if (m_bulkTimer)
     return;
-  // One chunk per turn even if the socket drains immediately. Only bulk
-  // packets wait for this timer. All pressure signals are local to this stream.
+  // A click is blocked by a paste. Allow up to four chunks per
+  // turn, still checking socket readiness between them.
+  // Input or backpressure restores the usual one-chunk budget.
+  if (!m_output.empty() && m_output.front().pasteBurstLeft) {
+    auto &left = m_output.front().pasteBurstLeft;
+    if (!m_interactiveTurn && m_bulkDelayMs <= kNormalBulkDelayMs && --left > 0)
+      return;
+    left = kPasteBurstChunks;
+  }
   m_interactiveTurn = false;
   m_bulkTimer = m_events->newOneShotTimer(m_bulkDelayMs / 1000.0, nullptr);
   if (!m_bulkTimer)
@@ -373,6 +447,7 @@ void PacketStreamFilter::cancelOutput()
   cancelBulkTimer();
   m_output.clear();
   m_firstTrailingClipboard = m_output.end();
+  m_motionBeforePaste = m_output.end();
   m_mouseButtons.reset();
 }
 

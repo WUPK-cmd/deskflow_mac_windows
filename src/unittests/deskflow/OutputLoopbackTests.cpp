@@ -19,6 +19,7 @@
 
 #include <QDir>
 #include <QElapsedTimer>
+#include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
 #include <QNetworkProxy>
@@ -29,6 +30,7 @@
 #include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QTimer>
 #include <QtEndian>
 
 #include <chrono>
@@ -177,14 +179,18 @@ protected:
 
 bool waitFor(LoopbackEventQueue &events, const std::function<bool()> &condition)
 {
+  // Wake immediately on peer activity. The test sender uses a separate
+  // event queue, so poll it even when Qt has no incoming data.
+  QTimer poll;
+  poll.setTimerType(Qt::PreciseTimer);
+  poll.start(1);
   QElapsedTimer timer;
   timer.start();
   while (timer.elapsed() < 10000) {
     events.drain();
-    QCoreApplication::processEvents();
+    QCoreApplication::processEvents(QEventLoop::WaitForMoreEvents);
     if (condition())
       return true;
-    QTest::qWait(1);
   }
   return false;
 }
@@ -337,13 +343,17 @@ void OutputLoopbackTests::realTcpStreamPreservesClipboardAndInputOrdering()
 void OutputLoopbackTests::pausedReceiverPreservesPriorityAndBulkPacing_data()
 {
   QTest::addColumn<bool>("tls");
-  QTest::newRow("plain TCP") << false;
-  QTest::newRow("TLS") << true;
+  QTest::addColumn<int>("imageWidth");
+  QTest::newRow("plain TCP") << false << 0;
+  QTest::newRow("TLS") << true << 0;
+  QTest::newRow("TLS 1080p") << true << 1920;
+  QTest::newRow("TLS 1440p") << true << 2560;
 }
 
 void OutputLoopbackTests::pausedReceiverPreservesPriorityAndBulkPacing()
 {
   QFETCH(bool, tls);
+  QFETCH(int, imageWidth);
   if (tls && !QSslSocket::supportsSsl())
     QSKIP("Qt TLS backend unavailable");
   QTemporaryDir isolated;
@@ -402,7 +412,12 @@ void OutputLoopbackTests::pausedReceiverPreservesPriorityAndBulkPacing()
   QVERIFY(peer);
   peer->setReadBufferSize(1024);
 
-  const std::string payload(512 * 1024, 'Z');
+  // Use distinct data across chunk boundaries so a duplicated or swapped
+  // chunk cannot pass the byte comparison. Include a short final chunk.
+  const auto payloadSize = imageWidth ? imageWidth * (imageWidth * 9 / 16) * 4 + 37 : 512 * 1024;
+  std::string payload(payloadSize, 'Z');
+  for (size_t i = 0; i < payload.size(); ++i)
+    payload[i] = static_cast<char>((i * 17 + i / 251) & 0xff);
   StreamChunker::sendClipboard(&stream, std::make_shared<const std::string>(payload), 0, 7);
   // Pause application reads while the real send thread can progress. Filtering
   // events still runs, reproducing a sender with a non-reading peer.
@@ -425,16 +440,34 @@ void OutputLoopbackTests::pausedReceiverPreservesPriorityAndBulkPacing()
   ProtocolUtil::writef(&stream, kMsgDMouseUp, 1);
   ProtocolUtil::writef(&stream, kMsgDMouseWheel, 0, 120);
   ProtocolUtil::writef(&stream, kMsgDMouseRelMove, 5, 6);
-  ProtocolUtil::writef(&stream, kMsgDKeyDown1_1, 0x76, KeyModifierControl, 0x2f);
+  const std::string language = "zh";
+  ProtocolUtil::writef(&stream, kMsgDKeyDown, kKeyControl_L, 0, 0x1d, &language);
+  ProtocolUtil::writef(&stream, kMsgDKeyDown, 'a', KeyModifierControl, 0x1e, &language);
+  ProtocolUtil::writef(&stream, kMsgDKeyUp, 'a', KeyModifierControl, 0x1e);
+  ProtocolUtil::writef(&stream, kMsgDKeyUp, kKeyControl_L, 0, 0x1d);
+  ProtocolUtil::writef(&stream, kMsgCLeave);
+  ProtocolUtil::writef(&stream, kMsgCEnter, 10, 20, 8, 0);
+  ProtocolUtil::writef(&stream, kMsgDKeyDown, kKeyControl_R, 0, 0x11d, &language);
+  QElapsedTimer handoff;
+  handoff.start();
+  ProtocolUtil::writef(&stream, kMsgDKeyDown, 'v', KeyModifierControl, 0x2f, &language);
+  ProtocolUtil::writef(&stream, kMsgDKeyUp, 'v', KeyModifierControl, 0x2f);
+  ProtocolUtil::writef(&stream, kMsgDKeyUp, kKeyControl_R, 0, 0x11d);
   ProtocolUtil::writef(&stream, kMsgCKeepAlive);
   if (tls) {
     ProtocolUtil::writef(&stream, deskflow::Microphone::kAckMessage);
     ProtocolUtil::writef(&stream, deskflow::Microphone::kAckMessage);
   }
+  ProtocolUtil::writef(&stream, kMsgDMouseMove, 12, 21);
   ProtocolUtil::writef(&stream, kMsgCLeave);
+  // The small cases exercise a slow reader throughout. For larger images
+  // let the peer read normally once the handoff has been queued.
+  if (imageWidth)
+    peer->setReadBufferSize(0);
 
   QByteArray buffered;
   QList<QByteArray> packets;
+  int leaves = 0;
   QVERIFY(waitFor(events, [&] {
     buffered.append(peer->readAll());
     while (buffered.size() >= 4) {
@@ -444,12 +477,15 @@ void OutputLoopbackTests::pausedReceiverPreservesPriorityAndBulkPacing()
       if (buffered.size() < 4 + qsizetype(size))
         break;
       packets.append(buffered.mid(4, size));
+      if (packets.last() == "COUT")
+        ++leaves;
       buffered.remove(0, 4 + size);
     }
-    return failed || (!packets.empty() && packets.last() == "COUT");
+    return failed || leaves == 2;
   }));
   QVERIFY(!failed);
   QVERIFY(buffered.isEmpty());
+  const auto elapsed = handoff.elapsed();
   QByteArray assembled;
   QList<QByteArray> controls;
   int end = -1;
@@ -462,6 +498,11 @@ void OutputLoopbackTests::pausedReceiverPreservesPriorityAndBulkPacing()
   for (qsizetype i = 0; i < packets.size(); ++i) {
     const auto &packet = packets[i];
     if (packet.startsWith("DCLP")) {
+      QVERIFY(packet.size() >= 14);
+      QVERIFY(end < 0);
+      QCOMPARE(quint8(packet[4]), quint8(0));
+      QCOMPARE(qFromBigEndian<quint32>(packet.constData() + 5), quint32(7));
+      QCOMPARE(qFromBigEndian<quint32>(packet.constData() + 10), quint32(packet.size() - 14));
       if (quint8(packet[9]) == ChunkType::DataChunk)
         assembled += packet.mid(14);
       if (quint8(packet[9]) == ChunkType::DataEnd)
@@ -474,9 +515,11 @@ void OutputLoopbackTests::pausedReceiverPreservesPriorityAndBulkPacing()
       ++earlyAcks;
     } else if (packet.startsWith("CALV")) {
       heartbeat = int(i);
-    } else if (packet.startsWith("DKDN") && qFromBigEndian<quint16>(packet.constData() + 6) == KeyModifierControl) {
+    } else if (packet.startsWith("DKDL") && qFromBigEndian<quint16>(packet.constData() + 4) == 'v') {
       paste = int(i);
-    } else if (packet != "COUT") {
+    } else {
+      if (packet == "COUT" && paste < 0)
+        QVERIFY(end < 0);
       if (packet.startsWith("DKDN"))
         typing = int(i);
       if (packet.startsWith("DMMV"))
@@ -492,7 +535,22 @@ void OutputLoopbackTests::pausedReceiverPreservesPriorityAndBulkPacing()
   QVERIFY(heartbeat >= 0 && heartbeat < end);
   QCOMPARE(earlyAcks, tls ? 2 : 0);
   QVERIFY(paste > end);
-  QCOMPARE(controls, (QList<QByteArray>{"DKUP", "CIAK", "DKDN", "DMDN", "DMMV", "DMMV", "DMUP", "DMWM", "DMRM"}));
+  QCOMPARE(packets.at(lastMotion), QByteArray::fromHex("444d4d56 000c 0015"));
+  QCOMPARE(
+      packets.mid(paste + 1),
+      (QList<QByteArray>{
+          QByteArray::fromHex("444b5550 0076 0002 002f"), QByteArray::fromHex("444b5550 efe4 0000 011d"), "COUT"
+      })
+  );
+  QCOMPARE(
+      controls, (QList<QByteArray>{"DKUP", "CIAK", "DKDN", "DMDN", "DMMV", "DMMV", "DMUP", "DMWM", "DMRM", "DKDL",
+                                   "DKDL", "DKUP", "DKUP", "COUT", "CINN", "DKDL", "DMMV", "DKUP", "DKUP", "COUT"})
+  );
+  if (imageWidth)
+    qInfo(
+        "TLS handoff bytes=%d ctrlVToLeaveMs=%lld payloadAndOrderVerified=1", payloadSize,
+        static_cast<long long>(elapsed)
+    );
   stream.close();
   events.drain();
 }

@@ -16,6 +16,16 @@ private Q_SLOTS:
   void ordinaryInputOvertakesTrailingClipboard();
   void modifiedKeysRemainClipboardBarriers_data();
   void modifiedKeysRemainClipboardBarriers();
+  void controlAndSelectionDoNotBlockHandoff();
+  void pendingPasteAllowsMotionButKeepsFocus();
+  void pendingPasteRespectsInputBoundaries_data();
+  void pendingPasteRespectsInputBoundaries();
+  void pendingPasteCoalescesMotionOnBusySocket();
+  void pasteBurstIsBoundedAndBacksOff();
+  void pasteThenLeaveDrainsOnSocketCompletion();
+  void pasteThenLeaveYieldsOnSynchronousStreams();
+  void pasteThenLeavePreservesClipboardGenerations();
+  void disconnectDuringPasteDropsPendingHandoff();
   void heartbeatBypassesQueuedPasteBarrier();
   void bulkFeedWaitsForTimerWhileInputRemainsImmediate();
   void microphoneDoesNotTrapMotionBehindClipboard();

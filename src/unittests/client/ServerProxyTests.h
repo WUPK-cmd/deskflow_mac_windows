@@ -22,6 +22,7 @@ private Q_SLOTS:
   void clipboardReturn_preservesEntrySequenceAndBytes();
   void typingBurst_preservesKeysRepeatsAndReleases();
   void controlMapping_preservesSideAndReleases();
+  void pasteThenLeave_usesCurrentClipboardBeforeMappedKey();
   void mouseMove_idleBatch_coalescesToLatest();
   void mouseMove_afterDisplayChange_resumesOnAckWithoutKeypress();
   void mouseMove_dragBatch_preservesEveryPosition();
